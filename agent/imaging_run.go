@@ -98,6 +98,11 @@ type imagingRun struct {
 	ended   chan struct{}
 	release func()
 	bucket  imagingBucket
+	// done closes once, by finish or by a service stop before its final;
+	// meterCtx ends a progress request still out at the stop
+	quiet       sync.Once
+	meterCtx    context.Context
+	meterCancel context.CancelFunc
 
 	mu                    sync.Mutex
 	step                  string
@@ -112,11 +117,14 @@ type imagingRun struct {
 	hookState                []int8
 	sealed, warned, finished bool
 	netSince, batterySince   time.Time
+	// the stream length the source announced, 0 while unknown
+	expectedBytes int64
 }
 
 func (a *Agent) imagingRunStart(ctx context.Context, claim imagingClaim, t *imagingTransfer) *imagingRun {
 	r := &imagingRun{a: a, claim: claim, t: t, done: make(chan struct{}), metered: make(chan struct{}), ended: make(chan struct{}), step: "snapshot"}
 	r.ctx, r.cancel = context.WithCancelCause(ctx)
+	r.meterCtx, r.meterCancel = context.WithCancel(context.Background())
 	t.run = r
 	if claim.RunConfig.KeepAwake {
 		if release, err := holdAwake(24 * time.Hour); err != nil {
@@ -216,6 +224,13 @@ func (r *imagingRun) uploaded(raw, sent int) {
 	r.mu.Unlock()
 }
 
+// expect sets the stream length the source announced.
+func (r *imagingRun) expect(n int64) {
+	r.mu.Lock()
+	r.expectedBytes = n
+	r.mu.Unlock()
+}
+
 func (r *imagingRun) sealedNow() {
 	if r == nil {
 		return
@@ -265,6 +280,9 @@ func (r *imagingRun) body(final *imagingFinal, onlyLogHooks bool) (map[string]an
 	b["state"], b["step"], b["pause_reason"] = state, r.step, reason
 	b["counters"] = map[string]any{"bytes_read": r.bytesRead, "blocks_read": r.blocksRead, "blocks_new": r.blocksNew, "bytes_sent": r.bytesSent,
 		"rate": rate, "eta": nil, "expected_bytes": nil, "dedup_permille": dedup, "compression_permille": compression}
+	if r.expectedBytes > 0 {
+		b["counters"].(map[string]any)["expected_bytes"] = r.expectedBytes
+	}
 	if final != nil {
 		b["final"] = imagingFinal{final.Status, sdioCut(strings.TrimSpace(final.Reason), imagingReasonMax)}
 	}
@@ -314,7 +332,7 @@ func (r *imagingRun) meter(tick <-chan time.Time) {
 			taken.hooks = 0
 		}
 		raw, _ := json.Marshal(body)
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(r.meterCtx, 30*time.Second)
 		data, status, err := r.t.request(ctx, http.MethodPatch, "progress/", raw, "application/json")
 		cancel()
 		r.answered(data, status, err, taken)
@@ -325,6 +343,9 @@ func (r *imagingRun) meter(tick <-chan time.Time) {
 		}
 	}
 }
+
+// stopMeter ends the meter after the request it has out.
+func (r *imagingRun) stopMeter() { r.quiet.Do(func() { close(r.done) }) }
 
 // send is a PATCH with the retry of a final result; it gives the status.
 func (r *imagingRun) send(final *imagingFinal, onlyLogHooks bool) int {
@@ -371,8 +392,9 @@ func (r *imagingRun) finish(err error, phase string) error {
 		}()
 		r.runHooks("post-backup")
 	}()
-	close(r.done)
+	r.stopMeter()
 	<-r.metered
+	r.meterCancel()
 	if r.release != nil {
 		r.release()
 	}
@@ -747,6 +769,8 @@ func (a *Agent) imagingServiceStop() {
 	final := &imagingFinal{"interrupted", "The agent service stopped."}
 	deadline := time.Now().Add(imagingStopWait + imagingStopFinal)
 	r.cancel(final)
+	// a stopping service reports no more progress; its final is the last PATCH
+	r.stopMeter()
 	select {
 	case <-r.ended:
 		return
@@ -765,6 +789,17 @@ func (a *Agent) imagingServiceStop() {
 		case <-time.After(time.Until(deadline)):
 		}
 		return
+	}
+	// a request the meter still has out gets half of what is left, so the
+	// server takes it before the final; a cancelled one ends at once
+	select {
+	case <-r.metered:
+	case <-time.After(time.Until(deadline) / 2):
+		r.meterCancel()
+		select {
+		case <-r.metered:
+		case <-time.After(time.Until(deadline) / 2):
+		}
 	}
 	r.reportRest(true)
 	body, _ := r.body(final, false)

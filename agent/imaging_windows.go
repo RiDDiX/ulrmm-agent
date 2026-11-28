@@ -123,9 +123,16 @@ type windowsImagingSource struct {
 	Used       int64
 }
 
-func nativeImagingCapability(ctx context.Context) ImagingCapability {
-	capability, _, _ := windowsImagingPreflight(ctx)
-	return capability
+// nativeImagingCapabilities probes the VSS method; only where it is not
+// ready does the wbadmin preflight run, reported beside it.
+func nativeImagingCapabilities(ctx context.Context) (ImagingCapability, []ImagingCapability) {
+	h := vssInventory()
+	vss := vssCapability(h)
+	vss.host = &h
+	return vssSelect(vss, func() ImagingCapability {
+		capability, _, _ := windowsImagingPreflight(ctx)
+		return capability
+	})
 }
 
 func windowsImagingPreflight(ctx context.Context) (capability ImagingCapability, guid string, root string) {
@@ -296,6 +303,9 @@ func checkWindowsVSS(ctx context.Context) error {
 }
 
 func nativeImagingCapture(ctx context.Context, expected ImagingCapability) (io.ReadCloser, error) {
+	if expected.Method == windowsVSSMethod {
+		return startWindowsVSS(ctx, expected, vssJobFor(expected))
+	}
 	if !windowsImagingJobID.MatchString(expected.JobID) {
 		return nil, errors.New("Windows backup staging requires a valid capture request ID")
 	}

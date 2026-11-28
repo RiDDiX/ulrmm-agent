@@ -3,9 +3,19 @@
 
 package agent
 
-import "context"
+import (
+	"context"
+	"strings"
+)
 
-const linuxFilesMethod = "linux-files-v1"
+const (
+	linuxFilesMethod = "linux-files-v1"
+	windowsVSSMethod = "windows-vss-volumes-v1"
+)
+
+// imagingSparse: all-zero blocks of these methods are not stored, and their
+// seal covers the stored blocks by index.
+func imagingSparse(method string) bool { return method == windowsVSSMethod }
 
 // ImagingCapability describes the local backup source and the procedure needed
 // to recover it. Size describes the recovery disk and can differ from the stream.
@@ -30,6 +40,10 @@ type ImagingCapability struct {
 	Missing []string `json:"missing,omitempty"`
 	// Set by the agent from the run settings before the capture, never reported.
 	Priority string `json:"priority,omitempty"`
+	// the run of a VSS capture, which gets the child's events
+	run *imagingRun
+	// the Windows inventory of the probe, which its checks read too
+	host *vssHost
 }
 
 type ImagingVolume struct {
@@ -49,3 +63,19 @@ type ImagingVolume struct {
 type imagingStreamError struct{ reason string }
 
 func (e *imagingStreamError) Error() string { return "imaging stream failed: " + e.reason }
+
+// imagingTail keeps the last 2 KiB of the child's error output.
+type imagingTail struct{ b []byte }
+
+func (t *imagingTail) Write(p []byte) (int, error) {
+	t.b = append(t.b, p...)
+	if len(t.b) > 2048 {
+		t.b = append([]byte(nil), t.b[len(t.b)-2048:]...)
+	}
+	return len(p), nil
+}
+
+func (t *imagingTail) last() string {
+	lines := strings.Split(strings.TrimSpace(string(t.b)), "\n")
+	return strings.TrimSpace(lines[len(lines)-1])
+}

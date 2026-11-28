@@ -45,7 +45,7 @@ func TestLinuxImagingFstab(t *testing.T) {
 		{Name: "/dev/vda1", FSType: "vfat", UUID: "AB34", PartType: "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"},
 	}
 	const fstab = "UUID=root / ext4 defaults 0 1\nUUID=ab34 /boot/efi vfat defaults 0 2\n"
-	if excluded, err := linuxImagingFstab(parts, "/dev/vda2", fstab); err != nil || excluded != nil {
+	if excluded, err := linuxImagingFstab(parts, "/dev/vda2", fstab, true); err != nil || excluded != nil {
 		t.Fatal(excluded, err)
 	}
 	for _, required := range []string{
@@ -54,7 +54,7 @@ func TestLinuxImagingFstab(t *testing.T) {
 		"UUID=elsewhere /boot/ ext4 defaults 0 2", "UUID=elsewhere /./boot ext4 defaults 0 2",
 		"UUID=elsewhere /boot/efi/ vfat defaults 0 2",
 	} {
-		if _, err := linuxImagingFstab(parts, "/dev/vda2", fstab+required); err == nil {
+		if _, err := linuxImagingFstab(parts, "/dev/vda2", fstab+required, true); err == nil {
 			t.Fatalf("accepted a required mount outside the system disk: %s", required)
 		}
 	}
@@ -64,7 +64,7 @@ func TestLinuxImagingFstab(t *testing.T) {
 		"/dev/disk/by-uuid/AB34 /boot/efi vfat umask=0077 0 1\n" +
 		"/swap.img none swap sw 0 0\nPARTLABEL=swap none swap sw 0 0\n" +
 		"/dev/sr0 /media/cdrom0 udf,iso9660 user,noauto 0 0\n"
-	if _, err := linuxImagingFstab(parts, "/dev/vda2", stock); err != nil {
+	if _, err := linuxImagingFstab(parts, "/dev/vda2", stock, true); err != nil {
 		t.Fatal(err)
 	}
 	// Second disks, network shares and foreign swap stay out of the image instead of blocking it.
@@ -77,7 +77,7 @@ func TestLinuxImagingFstab(t *testing.T) {
 		// no disk of their own, or on the system disk under another link name
 		"/srv/data /export none bind 0 0\nnone /sys/fs/cgroup cgroup2 defaults 0 0\n"+
 		"shm /dev/shm tmpfs defaults 0 0\noverlay /merged overlay defaults 0 0\n"+
-		"/dev/disk/by-id/virtio-sys-part4 /srv/fast ext4 defaults 0 2\n")
+		"/dev/disk/by-id/virtio-sys-part4 /srv/fast ext4 defaults 0 2\n", true)
 	want := []string{
 		"/media/frigate (UUID=0f1e2d3c-aaaa-4bbb-8ccc-123456789abc)", "/srv/media (/dev/disk/by-uuid/77aa)",
 		"/data (/dev/sdb1)", "/backup (UUID=gone)", "/mnt/nas (nas:/export)", "swap (UUID=other)",
@@ -85,18 +85,18 @@ func TestLinuxImagingFstab(t *testing.T) {
 	if err != nil || !slices.Equal(excluded, want) {
 		t.Fatal(excluded, err)
 	}
-	if _, err := linuxImagingFstab(parts, "/dev/vda2", stock+"/dev/vda3 none swap sw 0 0\n"); err == nil {
+	if _, err := linuxImagingFstab(parts, "/dev/vda2", stock+"/dev/vda3 none swap sw 0 0\n", true); err == nil {
 		t.Fatal("accepted a system disk partition by its kernel name")
 	}
 	parts[2].PartLabel = ""
 	parts[1].Label, parts[2].Label = "same", "same"
-	if _, err := linuxImagingFstab(parts, "/dev/vda2", fstab+"LABEL=same none swap sw 0 0\n"); err == nil {
+	if _, err := linuxImagingFstab(parts, "/dev/vda2", fstab+"LABEL=same none swap sw 0 0\n", true); err == nil {
 		t.Fatal("accepted a label several partitions share")
 	}
 	// parted names every partition "primary"; UUID mounts must not depend on map order.
 	parts[0].PartLabel, parts[1].PartLabel = "primary", "primary"
 	for range 200 {
-		if _, err := linuxImagingFstab(parts, "/dev/vda2", fstab); err != nil {
+		if _, err := linuxImagingFstab(parts, "/dev/vda2", fstab, true); err != nil {
 			t.Fatal(err)
 		}
 	}

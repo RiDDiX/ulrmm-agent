@@ -24,16 +24,17 @@ type imagingCheck struct {
 
 // imagingRunProbe: each OS decides whether its fixes run before the
 // capability is read. Tests replace it.
-var imagingRunProbe = func(ctx context.Context, a *Agent, autoSetup, smart string) (ImagingCapability, []imagingCheck) {
+var imagingRunProbe = func(ctx context.Context, a *Agent, autoSetup, smart string) (ImagingCapability, []ImagingCapability, []imagingCheck) {
 	now := a.serverNowMs()
-	capability, osChecks := imagingOSChecks(autoSetup, now, func() ImagingCapability { return nativeImagingCapability(ctx) })
-	return capability, imagingCheckList(capability, a.Health().Disks, smart, osChecks, now)
+	primary, all, osChecks := imagingOSChecks(autoSetup, now, func() (ImagingCapability, []ImagingCapability) { return nativeImagingCapabilities(ctx) })
+	return primary, all, imagingCheckList(primary, all, a.Health().Disks, smart, osChecks, now)
 }
 
 // imagingProbe recomputes the capability and the checks with the fixes the
 // config state allows. A result is stored only under the config state it
-// read; checks_version is that document's version.
-func (a *Agent) imagingProbe(ctx context.Context) ImagingCapability {
+// read; checks_version is that document's version. It gives the primary
+// capability and every method's.
+func (a *Agent) imagingProbe(ctx context.Context) (ImagingCapability, []ImagingCapability) {
 	s := &a.imaging
 	s.probe.Lock()
 	defer s.probe.Unlock()
@@ -44,19 +45,19 @@ func (a *Agent) imagingProbe(ctx context.Context) ImagingCapability {
 	}
 	s.wakeProbe = false
 	s.mu.Unlock()
-	capability, checks := imagingRunProbe(ctx, a, autoSetup, smart)
+	capability, all, checks := imagingRunProbe(ctx, a, autoSetup, smart)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.gen != gen {
-		return capability
+		return capability, all
 	}
 	if !s.fixesSent {
 		imagingKeepFixed(s.checks, checks)
 	}
-	s.capability, s.checks, s.checksAt, s.checksAtMs = capability, checks, time.Now().Round(0), a.serverNowMs()
+	s.capability, s.capabilities, s.checks, s.checksAt, s.checksAtMs = capability, all, checks, time.Now().Round(0), a.serverNowMs()
 	s.checksVersion, s.probeGen, s.fixesSent = version, gen, false
 	s.probeSeq++
-	return capability
+	return capability, all
 }
 
 // imagingKeepFixed carries a fix no answered poll has reported into the
@@ -79,7 +80,7 @@ func (a *Agent) imagingCached(ctx context.Context) ImagingCapability {
 	never, capability := s.checksAt.IsZero(), s.capability
 	s.mu.Unlock()
 	if never {
-		return a.imagingProbe(ctx)
+		capability, _ = a.imagingProbe(ctx)
 	}
 	return capability
 }
@@ -98,12 +99,18 @@ func (a *Agent) imagingRecheck() (due, wake bool) {
 	return wake || !s.capability.Ready || time.Since(s.checksAt) >= imagingProbeEvery, wake
 }
 
-func imagingCheckList(capability ImagingCapability, disks []HDisk, smart string, osChecks []imagingCheck, now int64) []imagingCheck {
-	method := imagingCheck{ID: "method." + capability.Method, State: "ok", Blocking: true}
-	if !capability.Ready {
-		method.State, method.Detail = "missing", capability.Reason
+// imagingCheckList has one method check per probed method; only the
+// primary one blocks.
+func imagingCheckList(primary ImagingCapability, all []ImagingCapability, disks []HDisk, smart string, osChecks []imagingCheck, now int64) []imagingCheck {
+	var list []imagingCheck
+	for _, c := range all {
+		method := imagingCheck{ID: "method." + c.Method, State: "ok", Blocking: c.Method == primary.Method}
+		if !c.Ready {
+			method.State, method.Detail = "missing", c.Reason
+		}
+		list = append(list, method)
 	}
-	list := append([]imagingCheck{method, imagingSmartCheck(disks, smart)}, osChecks...)
+	list = append(append(list, imagingSmartCheck(disks, smart)), osChecks...)
 	for i := range list {
 		c := &list[i]
 		c.ObservedAt, c.Detail, c.Fix = now, clip(c.Detail, imagingTextMax), clip(c.Fix, imagingTextMax)

@@ -8,10 +8,10 @@ import (
 	"slices"
 )
 
-func imagingOSChecks(_ string, _ int64, probe func() ImagingCapability) (ImagingCapability, []imagingCheck) {
-	capability := probe()
+func imagingOSChecks(_ string, _ int64, probe func() (ImagingCapability, []ImagingCapability)) (ImagingCapability, []ImagingCapability, []imagingCheck) {
+	capability, all := probe()
 	ext4 := slices.ContainsFunc(capability.Volumes, func(v ImagingVolume) bool { return v.FS == "ext4" })
-	return capability, []imagingCheck{imagingToolsCheck(func(name string) bool {
+	return capability, all, []imagingCheck{imagingToolsCheck(func(name string) bool {
 		_, err := exec.LookPath(name)
 		return err == nil
 	}, ext4)}

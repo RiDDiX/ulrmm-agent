@@ -6,6 +6,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -110,7 +111,8 @@ func TestNativeArchCheck(t *testing.T) {
 
 func TestCheckListShape(t *testing.T) {
 	reason := strings.Repeat("x", 600)
-	list := imagingCheckList(ImagingCapability{Method: "linux-files-v1", Reason: reason}, nil, "warn", []imagingCheck{{ID: "linux.tools.base", State: "ok"}}, 7)
+	files := ImagingCapability{Method: "linux-files-v1", Reason: reason}
+	list := imagingCheckList(files, []ImagingCapability{files}, nil, "warn", []imagingCheck{{ID: "linux.tools.base", State: "ok"}}, 7)
 	if len(list) != 3 || list[0].ID != "method.linux-files-v1" || list[0].State != "missing" || !list[0].Blocking || len(list[0].Detail) != imagingTextMax {
 		t.Fatalf("%+v", list)
 	}
@@ -119,7 +121,8 @@ func TestCheckListShape(t *testing.T) {
 			t.Fatalf("%+v", c)
 		}
 	}
-	if list := imagingCheckList(ImagingCapability{Method: "m", Ready: true}, nil, "warn", nil, 7); list[0].State != "ok" || list[1].ID != "smart.source" {
+	ready := ImagingCapability{Method: "m", Ready: true}
+	if list := imagingCheckList(ready, []ImagingCapability{ready}, nil, "warn", nil, 7); list[0].State != "ok" || list[1].ID != "smart.source" {
 		t.Fatalf("%+v", list)
 	}
 }
@@ -135,13 +138,16 @@ func TestLinuxToolsThroughPath(t *testing.T) {
 		}
 	}
 	t.Setenv("PATH", dir)
-	probe := func(fs string) func() ImagingCapability {
-		return func() ImagingCapability { return ImagingCapability{Volumes: []ImagingVolume{{Mount: "/", FS: fs}}} }
+	probe := func(fs string) func() (ImagingCapability, []ImagingCapability) {
+		return func() (ImagingCapability, []ImagingCapability) {
+			c := ImagingCapability{Volumes: []ImagingVolume{{Mount: "/", FS: fs}}}
+			return c, []ImagingCapability{c}
+		}
 	}
-	if _, checks := imagingOSChecks("safe", 1, probe("xfs")); len(checks) != 1 || checks[0].State != "ok" {
+	if _, _, checks := imagingOSChecks("safe", 1, probe("xfs")); len(checks) != 1 || checks[0].State != "ok" {
 		t.Fatalf("tools on PATH, no ext4: %+v", checks)
 	}
-	if _, checks := imagingOSChecks("safe", 1, probe("ext4")); checks[0].State != "manual" || checks[0].Detail != "Missing tools: dumpe2fs." {
+	if _, _, checks := imagingOSChecks("safe", 1, probe("ext4")); checks[0].State != "manual" || checks[0].Detail != "Missing tools: dumpe2fs." {
 		t.Fatalf("ext4 without dumpe2fs: %+v", checks)
 	}
 }
@@ -174,13 +180,14 @@ type probeStub struct {
 func stubImagingProbe(t *testing.T) *probeStub {
 	st := &probeStub{}
 	old := imagingRunProbe
-	imagingRunProbe = func(_ context.Context, a *Agent, autoSetup, _ string) (ImagingCapability, []imagingCheck) {
+	imagingRunProbe = func(_ context.Context, a *Agent, autoSetup, _ string) (ImagingCapability, []ImagingCapability, []imagingCheck) {
 		st.calls++
 		st.level = autoSetup
 		if st.during != nil {
 			st.during(a)
 		}
-		return ImagingCapability{Method: "m", Ready: !st.notReady}, slices.Clone(st.checks)
+		c := ImagingCapability{Method: "m", Ready: !st.notReady}
+		return c, []ImagingCapability{c}, slices.Clone(st.checks)
 	}
 	t.Cleanup(func() { imagingRunProbe = old })
 	return st
@@ -190,5 +197,94 @@ func drainImagingWake() {
 	select {
 	case <-imagingWake:
 	default:
+	}
+}
+
+func TestOnlyPrimaryMethodBlocks(t *testing.T) {
+	vss := ImagingCapability{Method: windowsVSSMethod, Reason: "Windows image backup needs UEFI firmware."}
+	wb := ImagingCapability{Method: "windows-wbadmin-tar-v1", Ready: true}
+	list := imagingCheckList(wb, []ImagingCapability{vss, wb}, nil, "warn", nil, 1)
+	if list[0].ID != "method."+windowsVSSMethod || list[0].Blocking || list[0].State != "missing" || list[0].Detail != vss.Reason ||
+		list[1].ID != "method.windows-wbadmin-tar-v1" || !list[1].Blocking || list[1].State != "ok" || list[2].ID != "smart.source" {
+		t.Fatalf("wbadmin primary: %+v", list)
+	}
+	wb.Ready = false
+	if list := imagingCheckList(vss, []ImagingCapability{vss, wb}, nil, "warn", nil, 1); !list[0].Blocking || list[1].Blocking {
+		t.Fatalf("vss primary: %+v", list)
+	}
+}
+
+func TestShadowStorageTarget(t *testing.T) {
+	for size, want := range map[int64]int64{10 << 30: 5 << 30, 100 << 30: 15 << 30, 100<<30 + 7: 15<<30 + 2, 1 << 30: 5 << 30} {
+		if got := vssShadowTarget(size); got != want {
+			t.Errorf("target of %d: %d, want %d", size, got, want)
+		}
+	}
+	vol, diff := `\\?\Volume{c}\`, `\\?\Volume{d}\`
+	argv := vssShadowArgv(vol, diff, 15<<30+2)
+	if strings.Join(argv, " ") != `C:\Windows\System32\vssadmin.exe resize shadowstorage /For=\\?\Volume{c}\ /On=\\?\Volume{d}\ /MaxSize=15361MB` {
+		t.Fatalf("argv %q", argv)
+	}
+	if got := vssRefVolume(`Win32_Volume.DeviceID="\\\\?\\Volume{c}\\"`); got != vol {
+		t.Fatalf("reference %q", got)
+	}
+	limited := vssShadowStorage{Volume: vol, Mount: "C:", Size: 100 << 30, Row: true, Diff: diff, MaxSpace: 320 << 20}
+	var ran [][]string
+	run := func(argv []string) error { ran = append(ran, argv); return nil }
+	after := func(string) (uint64, error) { return 15 << 30, nil }
+	for _, ok := range []vssShadowStorage{{Volume: vol, Size: 100 << 30}, {Volume: vol, Size: 100 << 30, Row: true, MaxSpace: vssUnbounded},
+		{Volume: vol, Size: 100 << 30, Row: true, MaxSpace: 15 << 30}} {
+		if c := imagingShadowStorageCheck([]vssShadowStorage{ok}, "safe", run, after, 5); c.State != "ok" || c.Blocking || len(ran) != 0 {
+			t.Fatalf("%+v: %+v", ok, c)
+		}
+	}
+	// a 900 MiB recovery volume with a low limit keeps it
+	small := vssShadowStorage{Volume: vol, Size: 900 << 20, Row: true, Diff: diff, MaxSpace: 100 << 20}
+	if c := imagingShadowStorageCheck([]vssShadowStorage{small}, "safe", run, after, 5); c.State != "ok" || c.Fix != "" || len(ran) != 0 {
+		t.Fatalf("small volume: %+v", c)
+	}
+	want := `C:\Windows\System32\vssadmin.exe resize shadowstorage /For=\\?\Volume{c}\ /On=\\?\Volume{d}\ /MaxSize=15360MB`
+	c := imagingShadowStorageCheck([]vssShadowStorage{limited}, "off", run, after, 5)
+	if c.State != "missing" || c.Detail != "Shadow storage of C: is limited to 320 MB." || c.Fix != want || len(c.FixArgv) != 6 || len(ran) != 0 {
+		t.Fatalf("off: %+v", c)
+	}
+	c = imagingShadowStorageCheck([]vssShadowStorage{limited}, "safe", run, after, 5)
+	if c.State != "fixed" || c.FixedAt == nil || *c.FixedAt != 5 || c.Fix != want || len(ran) != 1 || strings.Join(ran[0], " ") != want {
+		t.Fatalf("safe: %+v, ran %q", c, ran)
+	}
+	// exit code 0 is not enough: the limit is read again
+	still := func(string) (uint64, error) { return 320 << 20, nil }
+	if c := imagingShadowStorageCheck([]vssShadowStorage{limited}, "all", run, still, 5); c.State != "failed" || c.FixedAt != nil {
+		t.Fatalf("limit unchanged: %+v", c)
+	}
+	failing := func([]string) error { return errors.New("exit status 2") }
+	if c := imagingShadowStorageCheck([]vssShadowStorage{limited}, "safe", failing, after, 5); c.State != "failed" ||
+		c.Detail != "Raising the shadow storage of C: failed: exit status 2." {
+		t.Fatalf("failed fix: %+v", c)
+	}
+}
+
+func TestOSFamilyAllowlist(t *testing.T) {
+	for _, c := range []struct {
+		product byte
+		build   uint32
+		state   string
+	}{{1, 26100, "ok"}, {1, 26200, "ok"}, {3, 26100, "ok"}, {2, 26100, "ok"}, {1, 26300, "manual"}, {3, 26200, "manual"}, {1, 22631, "manual"}} {
+		got := imagingOSFamilyCheck(c.product, c.build)
+		if got.ID != "win.os_family" || got.State != c.state || got.Blocking || got.Fix != "" {
+			t.Errorf("%d %d: %+v", c.product, c.build, got)
+		}
+		if c.state == "manual" && got.Detail != fmt.Sprintf("Windows build %d has no recorded lab proof yet; every backup is checked against the snapshot's own file table.", c.build) {
+			t.Errorf("detail %q", got.Detail)
+		}
+	}
+	h := testHost()
+	h.Build = 26099
+	if c := vssCapability(h); c.Ready || c.Reason != "Windows build 26099 is older than the first supported build 26100." {
+		t.Fatalf("old build: %+v", c.Reason)
+	}
+	h.Build = 26300
+	if c := vssCapability(h); !c.Ready {
+		t.Fatalf("a build after the proven ones: %s", c.Reason)
 	}
 }

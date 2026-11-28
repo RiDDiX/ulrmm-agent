@@ -10,6 +10,7 @@ import (
 	"cmp"
 	"compress/gzip"
 	"context"
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -39,8 +40,22 @@ import (
 // START and PARTN come from sysfs: lsblk of util-linux 2.37 (ubuntu 22.04)
 // lacks both, 2.38 (debian 12) lacks PARTN.
 const linuxFilesColumns = ",PTUUID,PARTFLAGS"
-const linuxFilesRecovery = "Boot ULRMM Linux recovery media in UEFI mode and restore onto a blank disk with the same logical sector size that holds the recorded partitions. Extra volumes are not part of the disk restore. Keep the original disk detached: the restored disk carries the same UUIDs."
+const linuxFilesTarget = "a blank disk with the same logical sector size that holds the recorded partitions"
+const linuxFilesKeep = " Extra volumes are not part of the disk restore. Keep the original disk detached: the restored disk carries the same UUIDs."
+const linuxFilesRecovery = "Boot ULRMM Linux recovery media in UEFI mode and restore onto " + linuxFilesTarget + "." + linuxFilesKeep
+const linuxFilesRecoveryBIOS = "Boot ULRMM Linux recovery media and restore onto " + linuxFilesTarget + "." + linuxFilesKeep
+const linuxFilesRecoveryBoard = "Restore with x86-64 ULRMM recovery media: attach " + linuxFilesTarget + " to that machine, restore, and put the disk into the same board."
+const linuxFilesSPI = " The boot loader in the board's SPI flash is firmware; it is not part of the backup and stays on the board."
 const linuxFilesRun = "/run/ulrmm-imaging"
+
+// linuxFilesBootMax caps the boot area a point that does not boot through UEFI
+// carries: the disk head before the first partition and the partitions
+// without a file system.
+const linuxFilesBootMax = 64 << 20
+
+// linuxURLNamespace is the RFC 9562 URL namespace of the device-tree UUIDs.
+// Never change it: the device UUID of every board already reporting derives from it.
+var linuxURLNamespace = [16]byte{0x6b, 0xa7, 0xb8, 0x11, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8}
 
 var linuxNetworkFS = []string{"cifs", "smb3", "nfs", "nfs4", "ceph", "9p", "glusterfs", "davfs"}
 
@@ -55,10 +70,15 @@ type linuxFilesHost struct {
 	OSRelease string
 	DiskIDs   map[string]string // device path -> by-id name
 	UEFI      bool
+	DT        bool // device-tree firmware
 	DMI       string
+	Serial    string // device-tree serial number
+	Model     string // device-tree model
+	MTD       string // /proc/mtd
 	Arch      string
 	Probe     func(device string) map[string]string
 	Used      func(mount string) int64
+	Read      func(device string, offset, size int64) ([]byte, error)
 }
 
 // linuxFilesPlan is a live capability plus the block devices behind it.
@@ -74,9 +94,16 @@ func linuxFilesCurrent(ctx context.Context) linuxFilesPlan {
 		data, _ := os.ReadFile(name)
 		return string(data)
 	}
+	fstab := read("/etc/fstab")
+	disks, err := linuxImagingBlocks(ctx, linuxFilesColumns)
+	if err == nil && linuxFilesAutomount(disks, fstab) {
+		disks, err = linuxImagingBlocks(ctx, linuxFilesColumns)
+	}
 	h := linuxFilesHost{
-		MountInfo: read("/proc/self/mountinfo"), Fstab: read("/etc/fstab"), OSRelease: read("/etc/os-release"),
+		Disks: disks, MountInfo: read("/proc/self/mountinfo"), Fstab: fstab, OSRelease: read("/etc/os-release"),
 		DMI: read("/sys/class/dmi/id/product_uuid"), Arch: runtime.GOARCH, DiskIDs: map[string]string{},
+		Serial: read("/proc/device-tree/serial-number"), Model: read("/proc/device-tree/model"), MTD: read("/proc/mtd"),
+		Read:  linuxFilesReadAt,
 		Probe: func(device string) map[string]string { return linuxBlkid(ctx, device) },
 		Used: func(mount string) int64 {
 			var s unix.Statfs_t
@@ -86,8 +113,9 @@ func linuxFilesCurrent(ctx context.Context) linuxFilesPlan {
 			return int64(s.Blocks-s.Bfree) * int64(s.Frsize)
 		},
 	}
-	_, err := os.Stat("/sys/firmware/efi")
-	h.UEFI = err == nil
+	_, efi := os.Stat("/sys/firmware/efi")
+	_, dt := os.Stat("/sys/firmware/devicetree/base")
+	h.UEFI, h.DT = efi == nil, dt == nil
 	ids, _ := os.ReadDir(linuxDiskIDs)
 	for _, id := range ids {
 		device, err := filepath.EvalSymlinks(filepath.Join(linuxDiskIDs, id.Name()))
@@ -95,7 +123,6 @@ func linuxFilesCurrent(ctx context.Context) linuxFilesPlan {
 			h.DiskIDs[device] = id.Name()
 		}
 	}
-	h.Disks, err = linuxImagingBlocks(ctx, linuxFilesColumns)
 	linuxFilesSysfs("/sys/class/block", h.Disks)
 	plan := linuxFilesInventory(h)
 	if err != nil {
@@ -119,6 +146,90 @@ func linuxFilesSysfs(dir string, blocks []linuxImagingBlock) {
 		}
 		linuxFilesSysfs(dir, b.Children)
 	}
+}
+
+// linuxFilesReadAt reads size bytes at offset of a device opened read-only.
+func linuxFilesReadAt(device string, offset, size int64) ([]byte, error) {
+	f, err := os.Open(device)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data := make([]byte, size)
+	if _, err := f.ReadAt(data, offset); err != nil {
+		return nil, fmt.Errorf("read %s: %w", device, err)
+	}
+	return data, nil
+}
+
+// linuxFilesAutomounts lists the x-systemd.automount points of system disk
+// partitions that are not mounted.
+func linuxFilesAutomounts(disks []linuxImagingBlock, fstab string) []string {
+	var parts []linuxImagingBlock
+	for i := range disks {
+		if linuxImagingRoot(&disks[i]) != nil {
+			parts = disks[i].Children
+			break
+		}
+	}
+	var points []string
+	for _, line := range strings.Split(fstab, "\n") {
+		entry, _, _ := strings.Cut(line, "#")
+		f := strings.Fields(entry)
+		if len(f) < 4 || !strings.HasPrefix(f[1], "/") || !slices.Contains(strings.Split(f[3], ","), "x-systemd.automount") {
+			continue
+		}
+		source := f[0]
+		if link, ok := strings.CutPrefix(source, "/dev/disk/by-"); ok {
+			if kind, value, ok := strings.Cut(link, "/"); ok {
+				source = strings.ToUpper(kind) + "=" + value
+			}
+		}
+		prefix, value, _ := strings.Cut(source, "=")
+		for _, p := range parts {
+			id := map[string]string{"UUID": p.UUID, "PARTUUID": p.PartUUID, "LABEL": p.Label, "PARTLABEL": p.PartLabel}[prefix]
+			match := source == p.Name || (id != "" && (id == value || strings.HasSuffix(prefix, "UUID") && strings.EqualFold(id, value)))
+			if match && !slices.ContainsFunc(p.Mounts, func(m string) bool { return m != "" }) {
+				points = append(points, linuxUnescape(f[1]))
+			}
+		}
+	}
+	return points
+}
+
+// linuxFilesAutomount opens the automount points of unmounted system disk
+// partitions, which mounts them, and reports whether there were any.
+func linuxFilesAutomount(disks []linuxImagingBlock, fstab string) bool {
+	points := linuxFilesAutomounts(disks, fstab)
+	for _, point := range points {
+		if f, err := os.Open(point); err == nil {
+			f.Close()
+		}
+	}
+	return len(points) > 0
+}
+
+// linuxUUIDv5 is the RFC 9562 version 5 UUID of name in namespace.
+func linuxUUIDv5(namespace [16]byte, name string) string {
+	sum := sha1.Sum(append(namespace[:], name...))
+	u := sum[:16]
+	u[6] = u[6]&0x0f | 0x50
+	u[8] = u[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", u[0:4], u[4:6], u[6:8], u[8:10], u[10:16])
+}
+
+// linuxFilesGPT reads the GPT header in LBA 1 and returns its first usable
+// LBA. The restore recreates the table as sfdisk writes it, so only the
+// standard layout passes: entries at LBA 2, at most 16 KiB of them, and a first
+// usable LBA after them and not after the first partition.
+func linuxFilesGPT(lba1 []byte, sector, head int64) (int64, bool) {
+	if len(lba1) < 92 || string(lba1[:8]) != "EFI PART" {
+		return 0, false
+	}
+	first := binary.LittleEndian.Uint64(lba1[40:])
+	entries := uint64(binary.LittleEndian.Uint32(lba1[80:])) * uint64(binary.LittleEndian.Uint32(lba1[84:]))
+	return int64(first), binary.LittleEndian.Uint64(lba1[72:]) == 2 && entries <= 16384 &&
+		first <= uint64(head/sector) && first*uint64(sector) >= uint64(2*sector+16384)
 }
 
 // linuxFilesChoice keeps the offline method for layouts the live method refuses.
@@ -179,14 +290,29 @@ func linuxUnescape(s string) string {
 func linuxFilesInventory(h linuxFilesHost) linuxFilesPlan {
 	p := linuxFilesPlan{nodes: map[string]linuxImagingBlock{}, host: h}
 	c := &p.ImagingCapability
-	c.Method, c.Encryption, c.BootMode, c.Recovery = linuxFilesMethod, "unknown", "bios", linuxFilesRecovery
-	if h.UEFI {
+	c.Method, c.Encryption, c.Recovery = linuxFilesMethod, "unknown", linuxFilesRecovery
+	switch {
+	case h.UEFI:
 		c.BootMode = "uefi"
+	case h.Arch == "amd64":
+		c.BootMode, c.Recovery = "bios", linuxFilesRecoveryBIOS
+	case h.Arch == "arm64" && h.DT:
+		c.BootMode, c.Recovery = "firmware", linuxFilesRecoveryBoard
+		if strings.Contains(h.MTD, ` "loader"`) {
+			c.Recovery += linuxFilesSPI
+		}
+		c.Recovery += linuxFilesKeep
 	}
-	if h.Arch == "arm64" {
+	if h.Arch == "arm64" && c.BootMode == "uefi" {
 		c.Recovery += " Disk restore of arm64 points needs arm64 recovery media, which is not available yet."
 	}
 	c.DeviceUUID = strings.ToLower(strings.TrimSpace(h.DMI))
+	serial := strings.TrimRight(h.Serial, "\x00")
+	// boards without DMI: the serial number the device tree carries, never machine-id
+	if c.BootMode == "firmware" && c.DeviceUUID == "" && strings.Trim(serial, "0") != "" {
+		c.DeviceUUID = linuxUUIDv5(linuxURLNamespace, "devicetree:"+serial)
+	}
+	uefi := c.BootMode == "uefi"
 
 	type place struct{ node, disk *linuxImagingBlock }
 	devices := map[string]place{} // device path, first occurrence in the tree
@@ -339,12 +465,14 @@ func linuxFilesInventory(h linuxFilesHost) linuxFilesPlan {
 
 	c.Reason = func() string {
 		switch {
-		case !h.UEFI:
-			return "Live Linux backup requires UEFI."
-		case !linuxUUIDPattern.MatchString(c.DeviceUUID) || c.DeviceUUID == "00000000-0000-0000-0000-000000000000" || c.DeviceUUID == "ffffffff-ffff-ffff-ffff-ffffffffffff":
-			return "Live Linux backup requires a valid DMI product UUID."
 		case h.Arch != "amd64" && h.Arch != "arm64":
 			return "Live Linux backup requires x86-64 or arm64."
+		case c.BootMode == "":
+			return "Live Linux backup needs UEFI, BIOS or device-tree firmware boot."
+		case c.BootMode == "firmware" && c.DeviceUUID == "":
+			return "Live Linux backup on a device-tree board needs a serial number in /proc/device-tree/serial-number."
+		case !linuxUUIDPattern.MatchString(c.DeviceUUID) || c.DeviceUUID == "00000000-0000-0000-0000-000000000000" || c.DeviceUUID == "ffffffff-ffff-ffff-ffff-ffffffffffff":
+			return "Live Linux backup requires a valid DMI product UUID."
 		case root == nil:
 			return "No mounted Linux root could be associated with a local disk"
 		}
@@ -358,11 +486,15 @@ func linuxFilesInventory(h linuxFilesHost) linuxFilesPlan {
 			what = root.Type
 		case root.FSType != "ext4":
 			what = root.FSType
-		case system.PTType != "gpt":
+		case system.PTType != "gpt" && (uefi || system.PTType != "dos"):
 			what = "a " + cmp.Or(system.PTType, "missing") + " partition table"
 		}
 		if what != "" {
-			return "Live Linux backup needs an ext4 root on a GPT partition. This root uses " + what + "."
+			table := "GPT"
+			if !uefi {
+				table = "GPT or MBR"
+			}
+			return "Live Linux backup needs an ext4 root on a " + table + " partition. This root uses " + what + "."
 		}
 		if (system.SectorSize != 512 && system.SectorSize != 4096) || system.Size <= 0 || system.Size%int64(system.SectorSize) != 0 {
 			return "Unsupported Linux disk geometry"
@@ -375,9 +507,10 @@ func linuxFilesInventory(h linuxFilesHost) linuxFilesPlan {
 				return "System volumes span more than one disk."
 			}
 		}
-		if _, err := linuxImagingFstab(system.Children, root.Name, h.Fstab); err != nil {
+		if _, err := linuxImagingFstab(system.Children, root.Name, h.Fstab, uefi); err != nil {
 			return err.Error()
 		}
+		head, boot := int64(0), int64(0)
 		for _, part := range system.Children {
 			switch fs := part.FSType; {
 			case len(part.Children) != 0 || (fs != "ext4" && fs != "vfat" && fs != "swap" && fs != ""):
@@ -386,6 +519,29 @@ func linuxFilesInventory(h linuxFilesHost) linuxFilesPlan {
 				return part.Name + " on the system disk is not mounted."
 			case part.PartN <= 0 || part.Start <= 0:
 				return "Could not read the start and number of " + part.Name + "."
+			case system.PTType == "dos" && (part.PartN > 4 || slices.Contains([]string{"0x5", "0xf", "0x85"}, part.PartType)):
+				return "Live Linux backup supports primary MBR partitions only."
+			case fs == "" && !uefi:
+				boot += part.Size
+			}
+			if head == 0 || part.Start*512 < head {
+				head = part.Start * 512
+			}
+		}
+		if !uefi {
+			if boot += head; boot > linuxFilesBootMax {
+				return "The boot area of the system disk, before the first partition and in partitions without a file system, is larger than 64 MiB."
+			}
+			sector := int64(system.SectorSize)
+			if system.PTType == "gpt" {
+				lba1, err := h.Read(system.Name, sector, sector)
+				if _, ok := linuxFilesGPT(lba1, sector, head); err != nil || !ok {
+					return "The system disk needs a standard GPT: entries at LBA 2, at most 16 KiB of them."
+				}
+			}
+			// the restore names the partitions <signature>-NN
+			if _, err := hex.DecodeString(system.PTUUID); system.PTType == "dos" && (err != nil || len(system.PTUUID) != 8) {
+				return "The MBR system disk has no disk signature."
 			}
 		}
 		for _, v := range c.Volumes {
@@ -393,7 +549,7 @@ func linuxFilesInventory(h linuxFilesHost) linuxFilesPlan {
 				continue
 			}
 			if v.FS == "vfat" && !slices.Contains([]string{"FAT12", "FAT16", "FAT32"}, h.Probe(p.nodes[v.ID].Name)["VERSION"]) {
-				return "Could not read the FAT type of the EFI system partition."
+				return "Could not read the FAT type of " + v.Mount + "."
 			}
 			if v.ID == "" || uuids[v.ID] > 1 {
 				return "Another disk carries the same UUID as a system volume."
@@ -410,8 +566,10 @@ func linuxFilesInventory(h linuxFilesHost) linuxFilesPlan {
 	for _, part := range system.Children {
 		c.MinTargetSize = max(c.MinTargetSize, part.Start*512+part.Size)
 	}
-	// the backup GPT: 16 KiB of entries and one header sector
-	c.MinTargetSize += 16384 + int64(system.SectorSize)
+	// the backup GPT: 16 KiB of entries and one header sector; MBR has none
+	if system.PTType == "gpt" {
+		c.MinTargetSize += 16384 + int64(system.SectorSize)
+	}
 	return p
 }
 
@@ -489,6 +647,11 @@ func startLinuxFiles(ctx context.Context, expected ImagingCapability) (io.ReadCl
 	approved, err := json.Marshal(expected)
 	if err != nil {
 		return nil, err
+	}
+	// the child's mount namespace holds only what is mounted when it starts
+	if disks, err := linuxImagingBlocks(ctx, linuxFilesColumns); err == nil {
+		fstab, _ := os.ReadFile("/etc/fstab")
+		linuxFilesAutomount(disks, string(fstab))
 	}
 	cmd := exec.CommandContext(ctx, self, "imaging-stream", "--point", expected.JobID)
 	cmd.SysProcAttr = linuxFilesAttr()
@@ -595,22 +758,6 @@ func (s *imagingStream) Close() error {
 	return nil
 }
 
-// imagingTail keeps the last 2 KiB of the child's error output.
-type imagingTail struct{ b []byte }
-
-func (t *imagingTail) Write(p []byte) (int, error) {
-	t.b = append(t.b, p...)
-	if len(t.b) > 2048 {
-		t.b = append([]byte(nil), t.b[len(t.b)-2048:]...)
-	}
-	return len(p), nil
-}
-
-func (t *imagingTail) last() string {
-	lines := strings.Split(strings.TrimSpace(string(t.b)), "\n")
-	return strings.TrimSpace(lines[len(lines)-1])
-}
-
 // ImagingStreamCommand writes the live file backup of one approved point to
 // stdout. The agent starts it in a mount namespace of its own.
 func ImagingStreamCommand(args []string) error {
@@ -640,7 +787,7 @@ func ImagingStreamCommand(args []string) error {
 		return err
 	}
 	swapFiles, skip := linuxSwapFiles(ctx, volumes)
-	layout, err := linuxFilesLayout(ctx, plan, volumes, swapFiles, approved.Missing)
+	layout, boot, err := linuxFilesLayout(ctx, plan, volumes, swapFiles, approved.Missing)
 	if err != nil {
 		return err
 	}
@@ -649,7 +796,7 @@ func ImagingStreamCommand(args []string) error {
 		return err
 	}
 	out := bufio.NewWriterSize(os.Stdout, 1<<20)
-	trailer, err := writeLinuxFiles(out, layout, views, skip)
+	trailer, err := writeLinuxFiles(out, layout, boot, views, skip)
 	if err == nil {
 		err = out.Flush()
 	}
@@ -743,7 +890,57 @@ func linuxSwapFiles(ctx context.Context, volumes []linuxFilesVolume) ([]map[stri
 	return files, skip
 }
 
-func linuxFilesLayout(ctx context.Context, plan linuxFilesPlan, volumes []linuxFilesVolume, swapFiles []map[string]any, missing []string) ([]byte, error) {
+// linuxFilesBlob is a stream member the layout describes, written right after it.
+type linuxFilesBlob struct {
+	name string
+	data []byte
+}
+
+// linuxFilesBoot reads the boot area of a point that does not boot through
+// UEFI: the disk head before the first partition, which holds the boot code,
+// and every partition without a file system, such as a BIOS boot partition.
+func linuxFilesBoot(plan linuxFilesPlan) (map[string]any, []linuxFilesBlob, error) {
+	disk, sector := plan.disk, int64(plan.disk.SectorSize)
+	start := slices.MinFunc(disk.Children, func(a, b linuxImagingBlock) int { return cmp.Compare(a.Start, b.Start) }).Start
+	head, err := plan.host.Read(disk.Name, 0, start*512)
+	if err != nil {
+		return nil, nil, err
+	}
+	first, ok := int64(0), true
+	if disk.PTType == "gpt" {
+		first, ok = linuxFilesGPT(head[sector:], sector, int64(len(head)))
+	}
+	if !ok {
+		return nil, nil, errors.New("The backup source changed.")
+	}
+	digest := func(data []byte) string {
+		sum := sha256.Sum256(data)
+		return hex.EncodeToString(sum[:])
+	}
+	blobs := []linuxFilesBlob{{".ulrmm/boot/head.bin", head}}
+	raw := []map[string]any{}
+	for _, part := range disk.Children {
+		if part.FSType != "" {
+			continue
+		}
+		data, err := plan.host.Read(part.Name, 0, part.Size)
+		if err != nil {
+			return nil, nil, err
+		}
+		raw = append(raw, map[string]any{"partition": part.PartN, "size": part.Size, "sha256": digest(data)})
+		blobs = append(blobs, linuxFilesBlob{fmt.Sprintf(".ulrmm/boot/part-%d.bin", part.PartN), data})
+	}
+	loader := ""
+	if strings.Contains(plan.host.MTD, ` "loader"`) {
+		loader = "spi"
+	}
+	return map[string]any{
+		"head": map[string]any{"size": len(head), "sha256": digest(head)}, "raw": raw,
+		"pmbr_active": disk.PTType == "gpt" && head[446] == 0x80, "first_lba": first, "loader": loader,
+	}, blobs, nil
+}
+
+func linuxFilesLayout(ctx context.Context, plan linuxFilesPlan, volumes []linuxFilesVolume, swapFiles []map[string]any, missing []string) ([]byte, []linuxFilesBlob, error) {
 	sector := int64(plan.disk.SectorSize)
 	partitions, swap := []map[string]any{}, []map[string]any{}
 	for _, part := range plan.disk.Children {
@@ -769,19 +966,19 @@ func linuxFilesLayout(ctx context.Context, plan linuxFilesPlan, volumes []linuxF
 		case "ext4":
 			ext4, err := linuxExt4Settings(ctx, v.node.Name)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			fs["ext4"] = ext4
 		case "vfat":
 			bits, _ := strconv.Atoi(strings.TrimPrefix(linuxBlkid(ctx, v.node.Name)["VERSION"], "FAT"))
 			if bits != 12 && bits != 16 && bits != 32 {
-				return nil, errors.New("Could not read the FAT type of the EFI system partition.")
+				return nil, nil, errors.New("Could not read the FAT type of " + v.Mount + ".")
 			}
 			fs["vfat"] = map[string]any{"fat_bits": bits, "volume_id": strings.ReplaceAll(v.ID, "-", "")}
 		}
 		filesystems = append(filesystems, fs)
 	}
-	return json.Marshal(map[string]any{
+	doc := map[string]any{
 		"format": 1, "method": linuxFilesMethod, "boot_mode": plan.BootMode, "device_uuid": plan.DeviceUUID,
 		"arch":      map[string]string{"amd64": "x86_64", "arm64": "aarch64"}[runtime.GOARCH],
 		"os_id":     linuxOSRelease(plan.host.OSRelease, "ID"),
@@ -792,7 +989,18 @@ func linuxFilesLayout(ctx context.Context, plan linuxFilesPlan, volumes []linuxF
 		},
 		"filesystems": filesystems, "swap": swap, "swap_files": swapFiles,
 		"missing": append([]string{}, missing...), "fstab": plan.host.Fstab,
-	})
+	}
+	// format 2 carries the boot area; UEFI points stay format 1 for older recovery media
+	var blobs []linuxFilesBlob
+	if plan.BootMode != "uefi" {
+		boot, read, err := linuxFilesBoot(plan)
+		if err != nil {
+			return nil, nil, err
+		}
+		doc["format"], doc["boot"], doc["model"], blobs = 2, boot, strings.TrimRight(plan.host.Model, "\x00"), read
+	}
+	layout, err := json.Marshal(doc)
+	return layout, blobs, err
 }
 
 func linuxExt4Settings(ctx context.Context, device string) (map[string]any, error) {
@@ -963,9 +1171,9 @@ type linuxFilesAgain struct {
 	name string
 }
 
-// writeLinuxFiles writes the linux-files-v1 tar stream: layout, the volumes in
-// order, the index and the report.
-func writeLinuxFiles(out io.Writer, layout []byte, views []linuxFilesView, swap map[[2]uint64]bool) (linuxFilesTrailer, error) {
+// writeLinuxFiles writes the linux-files-v1 tar stream: layout, the boot area,
+// the volumes in order, the index and the report.
+func writeLinuxFiles(out io.Writer, layout []byte, boot []linuxFilesBlob, views []linuxFilesView, swap map[[2]uint64]bool) (linuxFilesTrailer, error) {
 	w := &linuxFilesWriter{written: &tarCounter{w: out}, swap: swap, buf: make([]byte, 1<<20),
 		changed: []string{}, vanished: []string{}, skipped: []linuxFilesSkip{}}
 	w.archive = tar.NewWriter(w.written)
@@ -975,6 +1183,11 @@ func writeLinuxFiles(out io.Writer, layout []byte, views []linuxFilesView, swap 
 	var t linuxFilesTrailer
 	if _, err := w.meta(".ulrmm/layout.json", layout); err != nil {
 		return t, err
+	}
+	for _, b := range boot {
+		if _, err := w.meta(b.name, b.data); err != nil {
+			return t, err
+		}
 	}
 	for _, v := range views {
 		if err := w.volume(v); err != nil {

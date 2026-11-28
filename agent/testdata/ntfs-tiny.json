@@ -1,0 +1,125 @@
+{
+  "created": "2026-11-25, Windows Server 2025 Datacenter Evaluation 10.0.26100.32230 lab guest (TCG), probe vssprobe build 8 (0ae823be), restored copy of the lab guest booted with the old NVRAM entry; fixture disk 8 MiB MBR (serial ULRMMW8-TINY), compressible non-zero patterns instead of random data, NTFS partition at disk offset 65536",
+  "image": {
+    "file": "ntfs-tiny.img.gz",
+    "raw_length": 7274496,
+    "raw_sha256": "f81c090fb62a02da105ffad9e4089ac7197df9e4853d606a4984bb0363b5b38e",
+    "state": "partition bytes read on the Linux host from the fixture disk after the guest set it offline (cleanly dismounted); the guest's own read under FSCTL_LOCK_VOLUME just before had SHA-256 e88dd193044061f94ff8fe29d21ad0fd4c09747e60a73da1fccb7844db4d393f (dismount metadata differs); file data and bitmap of this image are verified by ntfsprobe (go-ntfs) against the manifest",
+    "content": "the NTFS volume (partition) only, from byte 0 of its boot sector through its last sector including the backup boot sector; no partition table",
+    "gzip_sha256": "2c46b4ee342b311a364caa99a2abae1af7850e5ff6b4bc45c540b8bd156ac531"
+  },
+  "volume": {
+    "cluster_size": 4096,
+    "total_clusters": 1775,
+    "free_clusters": 706,
+    "bytes_per_sector": 512,
+    "number_sectors": 14207,
+    "bytes_per_file_record": 1024,
+    "mft_start_lcn": 592,
+    "mft2_start_lcn": 2,
+    "volume_serial": "DCA88557A8853156",
+    "label": "W8TINY"
+  },
+  "bitmap": {
+    "file": "bitmap-tiny.bin",
+    "sha256": "a78068c058cbe58e5aef4f3eb72927dd0e24eaa13ae59348aa2101b137619e3d",
+    "bytes": 222,
+    "set_bits": 1069,
+    "source": "FSCTL_GET_VOLUME_BITMAP on the idle live volume right after FlushFileBuffers, read before FSCTL_LOCK_VOLUME (no snapshot: VSS refused the 15 MiB volume, DoSnapshotSet 0x8004231F, and vssadmin refused a diff-area association for it); the raw image was read under FSCTL_LOCK_VOLUME right after; bit = cluster, LSB first, 1 = allocated"
+  },
+  "files": [
+    {
+      "path": "compressed.txt",
+      "size": 131072,
+      "sha256": "bbc0f40383d01c780160257b43c30e5e05b47d5f8dd0d6a318737a698776afa6",
+      "compressed": true,
+      "sparse": false,
+      "attributes": 2080,
+      "deleted": false
+    },
+    {
+      "path": "extended.bin",
+      "size": 300000,
+      "sha256": "9fe05d08d6b5c98352505aa14ca93a048ab226de3b97cb1983301d3b97cce3c8",
+      "compressed": false,
+      "sparse": false,
+      "attributes": 32,
+      "deleted": false
+    },
+    {
+      "path": "plain-multi.bin",
+      "size": 20000,
+      "sha256": "e2d154cfe5a3e54463a89edb8a4a772429ffe0f211ff5aef974e722f19d52e7c",
+      "compressed": false,
+      "sparse": false,
+      "attributes": 32,
+      "deleted": false
+    },
+    {
+      "path": "resident.txt",
+      "size": 300,
+      "sha256": "d4be6fe727e3cd5e7124e181de09ea9fd10d8d9dcddc9bec3daf7efbfa0ca71c",
+      "compressed": false,
+      "sparse": false,
+      "attributes": 32,
+      "deleted": false
+    },
+    {
+      "path": "sparse.bin",
+      "size": 262144,
+      "sha256": "81f7cdb2d98f78cedb7e05f2833d89614d42fe94283e93d921c43c1a999bc4b5",
+      "compressed": false,
+      "sparse": true,
+      "attributes": 544,
+      "deleted": false
+    },
+    {
+      "path": "tree\\level1\\level2\\level3\\Grüße-ñ-日本.txt",
+      "size": 24,
+      "sha256": "e81c543eaa19755cd6aa6e924ee9edd267cf9c43eede6af455dec2d0e9195661",
+      "compressed": false,
+      "sparse": false,
+      "attributes": 32,
+      "deleted": false
+    },
+    {
+      "path": "deleted.txt",
+      "size": 1000,
+      "sha256": "2ac7c27ada80ab7c5adb1ba88d01511e558325f2038a34f430ac0aa2b904ecd3",
+      "compressed": false,
+      "sparse": false,
+      "attributes": 32,
+      "deleted": true,
+      "mft_record": [
+        {
+          "record": 43,
+          "in_use": false
+        }
+      ]
+    }
+  ],
+  "extended_file": {
+    "path": "extended.bin",
+    "written_bytes": 5000,
+    "size": 300000,
+    "raw_peek": {
+      "bytes_checked_from_offset": 294912,
+      "extents": [
+        {
+          "vcn": 0,
+          "lcn": 64,
+          "clusters": 14
+        },
+        {
+          "vcn": 14,
+          "lcn": 1217,
+          "clusters": 60
+        }
+      ],
+      "from": 8192,
+      "nonzero_bytes": 294912,
+      "path": "X:\\extended.bin"
+    }
+  },
+  "hash_source": "Get-FileHash -Algorithm SHA256 (API object, Hash property), deleted.txt hashed before deletion"
+}

@@ -245,7 +245,6 @@ func TestLinuxFilesNotReady(t *testing.T) {
 		name, reason string
 		change       func(*linuxFilesHost)
 	}{
-		{"bios", "Live Linux backup requires UEFI.", func(h *linuxFilesHost) { h.UEFI = false }},
 		{"pi", "Live Linux backup requires a valid DMI product UUID.", func(h *linuxFilesHost) { h.DMI = "" }},
 		{"i386", "Live Linux backup requires x86-64 or arm64.", func(h *linuxFilesHost) { h.Arch = "386" }},
 		{"lvm root", gpt + "LVM.", func(h *linuxFilesHost) {
@@ -265,7 +264,7 @@ func TestLinuxFilesNotReady(t *testing.T) {
 			h.MountInfo += "50 22 8:1 / /boot rw - ext4 /dev/sda1 rw\n"
 		}},
 		{"no by-id", "The Linux system disk has no supported stable /dev/disk/by-id identifier", func(h *linuxFilesHost) { delete(h.DiskIDs, "/dev/nvme0n1") }},
-		{"fat type", "Could not read the FAT type of the EFI system partition.", func(h *linuxFilesHost) {
+		{"fat type", "Could not read the FAT type of /boot/efi.", func(h *linuxFilesHost) {
 			h.Probe = func(string) map[string]string { return map[string]string{} }
 		}},
 		{"cloned esp", "Another disk carries the same UUID as a system volume.", func(h *linuxFilesHost) {
@@ -292,6 +291,343 @@ func TestLinuxFilesNotReady(t *testing.T) {
 	}
 	if got := linuxFilesChoice(live, offline, errors.New("Linux disk imaging requires x86-64")); got.Method != linuxFilesMethod || got.Reason != live.Reason {
 		t.Fatalf("no offline fallback: %+v", got)
+	}
+}
+
+// rock1: a Radxa ROCK 5B+ without EFI or DMI, u-boot in SPI flash, GPT with
+// first-lba 34 on NVMe, FAT /config and /boot/efi as automounts.
+const rockLsblk = `{"blockdevices": [
+ {"name": "/dev/mtdblock0", "type": "disk", "size": 16777216, "log-sec": 512, "mountpoints": [null]},
+ {"name": "/dev/zram0", "type": "disk", "fstype": "swap", "uuid": "e814e7fd-c23d-4d2a-998e-ea224f986627", "size": 8368304128, "log-sec": 4096, "mountpoints": ["[SWAP]"]},
+ {"name": "/dev/nvme0n1", "type": "disk", "pttype": "gpt", "ptuuid": "b969e14a-fca5-4855-b2ee-587e4c95641a", "size": 1000204886016, "log-sec": 512, "mountpoints": [null], "children": [
+  {"name": "/dev/nvme0n1p1", "type": "part", "fstype": "vfat", "label": "config", "uuid": "4A1E-CFB0", "partlabel": "primary", "parttype": "0fc63daf-8483-4772-8e79-3d69d8477de4", "partuuid": "c50a15b9-7b80-41b2-adf9-52ed045e4871", "size": 16777216, "log-sec": 512, "mountpoints": ["/config"], "start": 32768, "partn": 1},
+  {"name": "/dev/nvme0n1p2", "type": "part", "fstype": "vfat", "label": "efi", "uuid": "4A20-2011", "partlabel": "primary", "parttype": "0fc63daf-8483-4772-8e79-3d69d8477de4", "partuuid": "8c64cddb-0110-4f0d-832f-b6d37ab3707f", "size": 314572800, "log-sec": 512, "mountpoints": ["/boot/efi"], "start": 65536, "partn": 2, "partflags": "0x4"},
+  {"name": "/dev/nvme0n1p3", "type": "part", "fstype": "ext4", "label": "rootfs", "uuid": "132943e9-493c-4393-8a92-35608dc6c145", "partlabel": "primary", "parttype": "0fc63daf-8483-4772-8e79-3d69d8477de4", "partuuid": "570d33bd-aca3-46c3-b9ff-1cda19982722", "size": 999856741888, "log-sec": 512, "mountpoints": ["/"], "start": 679936, "partn": 3, "partflags": "0x4"}
+ ]}
+]}`
+
+const rockMountinfo = `22 1 259:3 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p3 rw
+30 22 0:40 / /config rw,relatime shared:10 - autofs systemd-1 rw,fd=50,pgrp=1,timeout=0,minproto=5,maxproto=5,direct
+31 22 0:41 / /boot/efi rw,relatime shared:11 - autofs systemd-1 rw,fd=51,pgrp=1,timeout=0,minproto=5,maxproto=5,direct
+32 22 0:42 / /mnt/unraid-backups rw,relatime shared:12 - autofs systemd-1 rw,fd=52,pgrp=1,timeout=0,minproto=5,maxproto=5,direct
+40 30 259:1 / /config rw,relatime shared:20 - vfat /dev/nvme0n1p1 rw,fmask=0022
+41 31 259:2 / /boot/efi rw,relatime shared:21 - vfat /dev/nvme0n1p2 rw,fmask=0022
+`
+
+const rockFstab = `UUID=4A1E-CFB0 /config vfat defaults,x-systemd.automount 0 2
+UUID=4A20-2011 /boot/efi vfat defaults,x-systemd.automount 0 2
+UUID=132943e9-493c-4393-8a92-35608dc6c145 / ext4 defaults 0 1
+192.168.178.8:/mnt/user/Backups /mnt/unraid-backups nfs4 vers=4.2,soft,timeo=150,retrans=3,_netdev,noauto,x-systemd.automount,x-systemd.mount-timeout=30 0 0
+`
+
+const rockDisk = "nvme-WD_Red_SN700_1000GB_23123K800123"
+
+// linuxTestGPT is a disk head of size bytes with a GPT header at LBA 1.
+func linuxTestGPT(size, sector, firstLBA int64) []byte {
+	head := make([]byte, size)
+	head[510], head[511] = 0x55, 0xaa
+	h := head[sector:]
+	copy(h, "EFI PART")
+	binary.LittleEndian.PutUint64(h[40:], uint64(firstLBA))
+	binary.LittleEndian.PutUint64(h[72:], 2)
+	binary.LittleEndian.PutUint32(h[80:], 128)
+	binary.LittleEndian.PutUint32(h[84:], 128)
+	return head
+}
+
+// linuxTestDisks serves reads of devices from their first bytes; the rest reads as zeros.
+func linuxTestDisks(devices map[string][]byte) func(string, int64, int64) ([]byte, error) {
+	return func(device string, offset, size int64) ([]byte, error) {
+		data, ok := devices[device]
+		if !ok {
+			return nil, os.ErrNotExist
+		}
+		out := make([]byte, size)
+		if offset < int64(len(data)) {
+			copy(out, data[offset:])
+		}
+		return out, nil
+	}
+}
+
+func rockHost(t *testing.T) linuxFilesHost {
+	t.Helper()
+	var data struct{ BlockDevices []linuxImagingBlock }
+	if err := json.Unmarshal([]byte(rockLsblk), &data); err != nil {
+		t.Fatal(err)
+	}
+	// the boot loader copy the board's NVMe holds: idbloader at sector 64, a FIT at 16384
+	head := linuxTestGPT(16<<20, 512, 34)
+	copy(head[64*512:], "RKNS")
+	copy(head[16384*512:], []byte{0xd0, 0x0d, 0xfe, 0xed})
+	return linuxFilesHost{
+		Disks: data.BlockDevices, MountInfo: rockMountinfo, Fstab: rockFstab,
+		OSRelease: "PRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\nID=debian\n",
+		DiskIDs:   map[string]string{"/dev/nvme0n1": rockDisk},
+		DT:        true, Serial: "a1b2c3d4e5f60718\x00", Model: "Radxa ROCK 5B+\x00", Arch: "arm64",
+		MTD:   "dev:    size   erasesize  name\nmtd0: 01000000 00001000 \"loader\"\n",
+		Probe: func(string) map[string]string { return map[string]string{"VERSION": "FAT16", "TYPE": "vfat"} },
+		Used:  func(string) int64 { return 1 << 20 },
+		Read:  linuxTestDisks(map[string][]byte{"/dev/nvme0n1": head}),
+	}
+}
+
+func TestLinuxFilesBootModes(t *testing.T) {
+	plan := linuxFilesInventory(rockHost(t))
+	var mounts []string
+	for _, v := range plan.Volumes {
+		mounts = append(mounts, v.Mount+"|"+v.Kind)
+	}
+	// UUIDv5 in the URL namespace of "devicetree:" and the serial number, as Python's uuid.uuid5 gives it
+	if !plan.Ready || plan.BootMode != "firmware" || plan.DeviceUUID != "2db9b862-9fc3-5bc8-88a7-88ea37941576" ||
+		!reflect.DeepEqual(mounts, []string{"/|system", "/boot/efi|system", "/config|system"}) ||
+		plan.Scope != "Debian GNU/Linux 13 (trixie). Live file backup of the system disk file systems: /, /boot/efi, /config." ||
+		plan.MinTargetSize != 1000204886016 {
+		t.Fatalf("rock1: ready %v (%s), %s %s, %v, %q, %d", plan.Ready, plan.Reason, plan.BootMode, plan.DeviceUUID, mounts, plan.Scope, plan.MinTargetSize)
+	}
+	if want := "Restore with x86-64 ULRMM recovery media: attach a blank disk with the same logical sector size that holds the recorded partitions to that machine, restore, and put the disk into the same board." +
+		" The boot loader in the board's SPI flash is firmware; it is not part of the backup and stays on the board." +
+		" Extra volumes are not part of the disk restore. Keep the original disk detached: the restored disk carries the same UUIDs."; plan.Recovery != want {
+		t.Fatalf("recovery %q", plan.Recovery)
+	}
+	if linuxUUIDv5(linuxURLNamespace, "devicetree:0") == linuxUUIDv5(linuxURLNamespace, "devicetree:1") {
+		t.Fatal("serial numbers share a UUID")
+	}
+	for _, tc := range []struct {
+		name, mode, reason string
+		change             func(*linuxFilesHost)
+	}{
+		{"uefi wins", "uefi", "Live Linux backup requires a valid DMI product UUID.", func(h *linuxFilesHost) { h.UEFI = true }},
+		{"no device tree", "", "Live Linux backup needs UEFI, BIOS or device-tree firmware boot.", func(h *linuxFilesHost) { h.DT = false }},
+		{"no serial", "firmware", "Live Linux backup on a device-tree board needs a serial number in /proc/device-tree/serial-number.", func(h *linuxFilesHost) { h.Serial = "" }},
+		{"zero serial", "firmware", "Live Linux backup on a device-tree board needs a serial number in /proc/device-tree/serial-number.", func(h *linuxFilesHost) { h.Serial = "0000000000000000\x00" }},
+		{"i386", "", "Live Linux backup requires x86-64 or arm64.", func(h *linuxFilesHost) { h.Arch = "386" }},
+		{"nonstandard gpt", "firmware", "The system disk needs a standard GPT: entries at LBA 2, at most 16 KiB of them.", func(h *linuxFilesHost) {
+			head := linuxTestGPT(16<<20, 512, 34)
+			binary.LittleEndian.PutUint32(head[512+80:], 256)
+			h.Read = linuxTestDisks(map[string][]byte{"/dev/nvme0n1": head})
+		}},
+		{"no gpt header", "firmware", "The system disk needs a standard GPT: entries at LBA 2, at most 16 KiB of them.", func(h *linuxFilesHost) {
+			h.Read = linuxTestDisks(map[string][]byte{"/dev/nvme0n1": nil})
+		}},
+		{"head over 64 MiB", "firmware", "The boot area of the system disk, before the first partition and in partitions without a file system, is larger than 64 MiB.", func(h *linuxFilesHost) {
+			for i := range h.Disks[2].Children {
+				h.Disks[2].Children[i].Start += 64 << 11
+			}
+		}},
+		{"head and raw over 64 MiB", "firmware", "The boot area of the system disk, before the first partition and in partitions without a file system, is larger than 64 MiB.", func(h *linuxFilesHost) {
+			h.Disks[2].Children[0].FSType, h.Disks[2].Children[0].UUID, h.Disks[2].Children[0].Size = "", "", 48<<20+1
+			h.MountInfo = strings.Replace(h.MountInfo, "40 30 259:1 / /config rw,relatime shared:20 - vfat /dev/nvme0n1p1 rw,fmask=0022\n", "", 1)
+			h.Fstab = strings.Replace(h.Fstab, "UUID=4A1E-CFB0 /config vfat defaults,x-systemd.automount 0 2\n", "", 1)
+		}},
+	} {
+		h := rockHost(t)
+		tc.change(&h)
+		if plan := linuxFilesInventory(h); plan.Ready || plan.BootMode != tc.mode || plan.Reason != tc.reason {
+			t.Errorf("%s: ready %v, mode %q, reason %q", tc.name, plan.Ready, plan.BootMode, plan.Reason)
+		}
+	}
+
+	// a BIOS machine: the shared fixture without EFI
+	h := frigateHost(t)
+	h.UEFI = false
+	h.Read = linuxTestDisks(map[string][]byte{"/dev/nvme0n1": linuxTestGPT(1<<20, 512, 34)})
+	plan = linuxFilesInventory(h)
+	if want := strings.Replace(frigateWant(t).Recovery, " in UEFI mode", "", 1); !plan.Ready || plan.BootMode != "bios" || plan.Recovery != want {
+		t.Fatalf("bios: ready %v (%s), %s %q", plan.Ready, plan.Reason, plan.BootMode, plan.Recovery)
+	}
+}
+
+// biosMBR is a BIOS install on an MBR disk: a bootable ext4 root and a swap partition.
+func biosMBR(t *testing.T) linuxFilesHost {
+	t.Helper()
+	h := frigateHost(t)
+	h.UEFI = false
+	var disk linuxImagingBlock
+	if err := json.Unmarshal([]byte(`{"name": "/dev/nvme0n1", "type": "disk", "pttype": "dos", "ptuuid": "1A2B3C4D", "size": 1000204886016, "log-sec": 512, "children": [
+	 {"name": "/dev/nvme0n1p1", "type": "part", "fstype": "ext4", "parttype": "0x83", "uuid": "0b6f3d0e-6f1c-4a51-9d0e-2b8a7c1d4e5f", "partuuid": "1a2b3c4d-01", "size": 990000000000, "log-sec": 512, "mountpoints": ["/"], "start": 2048, "partn": 1, "partflags": "0x80"},
+	 {"name": "/dev/nvme0n1p2", "type": "part", "fstype": "swap", "parttype": "0x82", "uuid": "6c0b1e9a-0000-4000-8000-000000000002", "partuuid": "1a2b3c4d-02", "size": 8589934592, "log-sec": 512, "mountpoints": ["[SWAP]"], "start": 1933598720, "partn": 2}
+	]}`), &disk); err != nil {
+		t.Fatal(err)
+	}
+	h.Disks[0] = disk
+	h.MountInfo = strings.Replace(h.MountInfo, "30 22 259:1 / /boot/efi rw,relatime shared:2 - vfat /dev/nvme0n1p1 rw,fmask=0077\n", "", 1)
+	h.MountInfo = strings.Replace(h.MountInfo, "/dev/nvme0n1p2", "/dev/nvme0n1p1", 1)
+	h.Fstab = strings.Replace(h.Fstab, "UUID=ABCD-1234 /boot/efi vfat umask=0077 0 1\n", "UUID=6c0b1e9a-0000-4000-8000-000000000002 none swap sw 0 0\n", 1)
+	h.Read = func(string, int64, int64) ([]byte, error) {
+		return nil, errors.New("an MBR disk has no GPT header to read")
+	}
+	return h
+}
+
+func TestLinuxFilesMBRAndRawPartitions(t *testing.T) {
+	if plan := linuxFilesInventory(biosMBR(t)); !plan.Ready || plan.BootMode != "bios" {
+		t.Fatalf("bios mbr: ready %v (%s)", plan.Ready, plan.Reason)
+	}
+	uefi := biosMBR(t)
+	uefi.UEFI = true
+	if plan := linuxFilesInventory(uefi); plan.Ready || plan.Reason != "Live Linux backup needs an ext4 root on a GPT partition. This root uses a dos partition table." {
+		t.Fatalf("uefi mbr: %v %q", plan.Ready, plan.Reason)
+	}
+	for _, change := range []func(*linuxImagingBlock){
+		func(p *linuxImagingBlock) { p.PartN = 5 },
+		func(p *linuxImagingBlock) { p.PartType = "0x5" },
+	} {
+		h := biosMBR(t)
+		change(&h.Disks[0].Children[1])
+		if plan := linuxFilesInventory(h); plan.Ready || plan.Reason != "Live Linux backup supports primary MBR partitions only." {
+			t.Errorf("logical partition: %v %q", plan.Ready, plan.Reason)
+		}
+	}
+	// MBR keeps no backup table: a last partition up to the last sector fits a disk of the same size
+	end := biosMBR(t)
+	end.Disks[0].Children[1].Size = end.Disks[0].Size - end.Disks[0].Children[1].Start*512
+	if plan := linuxFilesInventory(end); !plan.Ready || plan.MinTargetSize != plan.Size {
+		t.Fatalf("mbr to the disk end: ready %v (%s), min target %d of %d", plan.Ready, plan.Reason, plan.MinTargetSize, plan.Size)
+	}
+	unsigned := biosMBR(t)
+	unsigned.Disks[0].PTUUID = ""
+	if plan := linuxFilesInventory(unsigned); plan.Ready || plan.Reason != "The MBR system disk has no disk signature." {
+		t.Fatalf("mbr without signature: %v %q", plan.Ready, plan.Reason)
+	}
+	// BIOS and GPT: GRUB's core.img in a BIOS boot partition without a file system
+	h := frigateHost(t)
+	h.UEFI = false
+	h.Disks[0].Children[0] = linuxImagingBlock{Name: "/dev/nvme0n1p1", Type: "part", PartType: "21686148-6449-6e6f-744e-656564454649",
+		PartUUID: "1C3E0000-0000-4000-8000-000000000001", Size: 1 << 20, SectorSize: 512, Start: 2048, PartN: 1}
+	h.MountInfo = strings.Replace(h.MountInfo, "30 22 259:1 / /boot/efi rw,relatime shared:2 - vfat /dev/nvme0n1p1 rw,fmask=0077\n", "", 1)
+	h.Fstab = strings.Replace(h.Fstab, "UUID=ABCD-1234 /boot/efi vfat umask=0077 0 1\n", "", 1)
+	h.Read = linuxTestDisks(map[string][]byte{"/dev/nvme0n1": linuxTestGPT(1<<20, 512, 34), "/dev/nvme0n1p1": []byte("core.img")})
+	plan := linuxFilesInventory(h)
+	if !plan.Ready || plan.Scope != "Debian GNU/Linux 13 (trixie). Live file backup of the system disk file systems: /." {
+		t.Fatalf("bios gpt: ready %v (%s)", plan.Ready, plan.Reason)
+	}
+	layout, blobs, err := linuxFilesLayout(context.Background(), plan, nil, []map[string]any{}, nil)
+	var got struct {
+		Format int
+		Boot   struct {
+			Head struct{ Size int64 }
+			Raw  []struct {
+				Partition int
+				Size      int64
+				SHA256    string
+			}
+			FirstLBA int64 `json:"first_lba"`
+		}
+	}
+	if err != nil || json.Unmarshal(layout, &got) != nil {
+		t.Fatal(err)
+	}
+	part := append([]byte("core.img"), make([]byte, 1<<20-8)...)
+	if got.Format != 2 || got.Boot.Head.Size != 1<<20 || len(got.Boot.Raw) != 1 || got.Boot.Raw[0].Partition != 1 || got.Boot.Raw[0].Size != 1<<20 ||
+		got.Boot.Raw[0].SHA256 != hex.EncodeToString(sha256Of(part)) || got.Boot.FirstLBA != 34 ||
+		len(blobs) != 2 || blobs[1].name != ".ulrmm/boot/part-1.bin" || !bytes.Equal(blobs[1].data, part) {
+		t.Fatalf("layout %s, %d members", layout, len(blobs))
+	}
+	h.Disks[0].Children[0].Size = 63<<20 + 1
+	if plan := linuxFilesInventory(h); plan.Ready {
+		t.Fatal("head and raw partitions above 64 MiB are ready")
+	}
+}
+
+func TestLinuxFilesLayoutFormats(t *testing.T) {
+	layoutOf := func(h linuxFilesHost) (map[string]any, []linuxFilesBlob) {
+		t.Helper()
+		plan := linuxFilesInventory(h)
+		if !plan.Ready {
+			t.Fatal(plan.Reason)
+		}
+		layout, blobs, err := linuxFilesLayout(context.Background(), plan, nil, []map[string]any{}, nil)
+		var doc map[string]any
+		if err != nil || json.Unmarshal(layout, &doc) != nil {
+			t.Fatal(err)
+		}
+		return doc, blobs
+	}
+	// UEFI points keep format 1 and its fields, so older recovery media restore them
+	doc, blobs := layoutOf(frigateHost(t))
+	var keys []string
+	for key := range doc {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	if want := []string{"arch", "boot_mode", "device_uuid", "disk", "efi_entry", "filesystems", "format", "fstab", "method", "missing", "os_id", "swap", "swap_files"}; doc["format"] != float64(1) || !slices.Equal(keys, want) || blobs != nil {
+		t.Fatalf("uefi layout keys %v, format %v, %d members", keys, doc["format"], len(blobs))
+	}
+
+	h := rockHost(t)
+	doc, blobs = layoutOf(h)
+	head, _ := h.Read("/dev/nvme0n1", 0, 16<<20)
+	sum := hex.EncodeToString(sha256Of(head))
+	want := map[string]any{
+		"head": map[string]any{"size": float64(16 << 20), "sha256": sum}, "raw": []any{},
+		"pmbr_active": false, "first_lba": float64(34), "loader": "spi",
+	}
+	disk := doc["disk"].(map[string]any)
+	if doc["format"] != float64(2) || doc["boot_mode"] != "firmware" || doc["model"] != "Radxa ROCK 5B+" || !reflect.DeepEqual(doc["boot"], want) ||
+		disk["pttype"] != "gpt" || len(disk["partitions"].([]any)) != 3 {
+		t.Fatalf("firmware layout %v", doc)
+	}
+	if len(blobs) != 1 || blobs[0].name != ".ulrmm/boot/head.bin" || !bytes.Equal(blobs[0].data, head) {
+		t.Fatalf("%d members", len(blobs))
+	}
+	if p := disk["partitions"].([]any)[2].(map[string]any); p["attrs"] != "0x4" || p["start"] != float64(679936) {
+		t.Fatalf("root partition %v", p)
+	}
+
+	// MBR: the disk signature as 8 hex characters, the boot flag as attrs; the active PMBR of a GPT disk
+	h = biosMBR(t)
+	h.Read = linuxTestDisks(map[string][]byte{"/dev/nvme0n1": make([]byte, 1<<20)})
+	doc, _ = layoutOf(h)
+	disk = doc["disk"].(map[string]any)
+	p := disk["partitions"].([]any)[0].(map[string]any)
+	if doc["format"] != float64(2) || disk["ptuuid"] != "1a2b3c4d" || p["attrs"] != "0x80" || p["type"] != "0x83" || p["uuid"] != "1a2b3c4d-01" ||
+		doc["boot"].(map[string]any)["first_lba"] != float64(0) || doc["boot"].(map[string]any)["pmbr_active"] != false {
+		t.Fatalf("mbr layout %v", doc)
+	}
+	h = frigateHost(t)
+	h.UEFI = false
+	active := linuxTestGPT(1<<20, 512, 2048)
+	active[446] = 0x80
+	h.Read = linuxTestDisks(map[string][]byte{"/dev/nvme0n1": active})
+	if doc, _ = layoutOf(h); doc["boot"].(map[string]any)["pmbr_active"] != true || doc["model"] != "" {
+		t.Fatalf("active pmbr %v", doc["boot"])
+	}
+}
+
+func TestLinuxFilesAutomounts(t *testing.T) {
+	h := rockHost(t)
+	if got := linuxFilesAutomounts(h.Disks, rockFstab); got != nil {
+		t.Fatalf("mounted points opened again: %v", got)
+	}
+	// after a reboot nothing has opened /config and /boot/efi yet; the network share stays shut
+	h.Disks[2].Children[0].Mounts, h.Disks[2].Children[1].Mounts = []string{""}, nil
+	fstab := strings.Replace(rockFstab, "UUID=4A20-2011", "/dev/disk/by-partuuid/8C64CDDB-0110-4F0D-832F-B6D37AB3707F", 1)
+	if got := linuxFilesAutomounts(h.Disks, fstab); !slices.Equal(got, []string{"/config", "/boot/efi"}) {
+		t.Fatalf("points %v", got)
+	}
+	if got := linuxFilesAutomounts(h.Disks, strings.ReplaceAll(rockFstab, ",x-systemd.automount", "")); got != nil {
+		t.Fatalf("plain fstab entries opened: %v", got)
+	}
+}
+
+func TestLinuxFilesStreamBootMembers(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "f"), []byte("x"), 0o600)
+	head := bytes.Repeat([]byte{0xab}, 3<<20)
+	var out bytes.Buffer
+	boot := []linuxFilesBlob{{".ulrmm/boot/head.bin", head}, {".ulrmm/boot/part-1.bin", []byte("core")}}
+	if _, err := writeLinuxFiles(&out, []byte(`{"format":2}`), boot, []linuxFilesView{{"root", dir}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	members, lines := readLinuxFiles(t, out.Bytes())
+	var names []string
+	for _, m := range members {
+		names = append(names, m.header.Name)
+	}
+	if want := []string{".ulrmm/layout.json", ".ulrmm/boot/head.bin", ".ulrmm/boot/part-1.bin", "v/root/", "v/root/f", ".ulrmm/index.jsonl.gz", ".ulrmm/report.json"}; !slices.Equal(names, want) ||
+		!bytes.Equal(members[1].data, head) || len(lines) != 2 {
+		t.Fatalf("members %q, %d index lines", names, len(lines))
 	}
 }
 
@@ -363,7 +699,7 @@ type linuxFilesMember struct {
 func writeLinuxFilesTree(t *testing.T, dir string) ([]byte, linuxFilesTrailer) {
 	t.Helper()
 	var out bytes.Buffer
-	trailer, err := writeLinuxFiles(&out, []byte(`{"format":1}`), []linuxFilesView{{"root", dir}}, nil)
+	trailer, err := writeLinuxFiles(&out, []byte(`{"format":1}`), nil, []linuxFilesView{{"root", dir}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -719,7 +1055,7 @@ func TestLinuxFilesWalkErrors(t *testing.T) {
 	if err := unix.Setrlimit(unix.RLIMIT_NOFILE, &low); err != nil {
 		t.Fatal(err)
 	}
-	_, err = writeLinuxFiles(io.Discard, []byte(`{}`), []linuxFilesView{{"root", dir}}, nil)
+	_, err = writeLinuxFiles(io.Discard, []byte(`{}`), nil, []linuxFilesView{{"root", dir}}, nil)
 	unix.Setrlimit(unix.RLIMIT_NOFILE, &limit)
 	if !errors.Is(err, unix.EMFILE) || !strings.HasPrefix(err.Error(), "read v/root/d/d/") {
 		t.Fatalf("walk without file descriptors: %v", err)

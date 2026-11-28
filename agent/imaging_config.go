@@ -112,6 +112,7 @@ type imagingState struct {
 	// last answered poll carried, probeGen the one the stored probe ran under
 	gen, reportedGen, probeGen int
 	capability                 ImagingCapability
+	capabilities               []ImagingCapability
 	checks                     []imagingCheck
 	// wall time, a suspend must not stretch the 6 h
 	checksAt      time.Time
@@ -485,10 +486,17 @@ func (a *Agent) imagingReport(capability ImagingCapability) (map[string]any, ima
 	if !s.upSince.IsZero() {
 		upSince = s.upSince.UnixMilli() + a.sec2.offset.Load()
 	}
+	// the stored list with the reported entry in its method's place
+	all := slices.Clone(s.capabilities)
+	if i := slices.IndexFunc(all, func(c ImagingCapability) bool { return c.Method == capability.Method }); i >= 0 {
+		all[i] = capability
+	} else {
+		all = []ImagingCapability{capability}
+	}
 	return map[string]any{
 		"protocol":     imagingProtocol,
 		"capability":   capability,
-		"capabilities": []ImagingCapability{capability},
+		"capabilities": all,
 		"config": map[string]any{"version": c.version, "hash": c.hash, "status": status, "errors": append([]imagingConfigError{}, c.errors...),
 			"checks_version": s.checksVersion},
 		"checks":     append([]imagingCheck{}, s.checks...),

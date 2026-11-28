@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -32,7 +33,11 @@ type imagingClaim struct {
 		KeepAwake       bool            `json:"keep_awake"`
 		Priority        string          `json:"priority"`
 		Smart           string          `json:"smart"`
+		// VSS points only
+		ExcludePagingFiles bool   `json:"exclude_paging_files"`
+		VSSWriterFailure   string `json:"vss_writer_failure"`
 	} `json:"run_config"`
+	FileCheckSeed          string        `json:"file_check_seed"`
 	Hooks                  []imagingHook `json:"hooks"`
 	NushellEnableConfig    bool          `json:"nushell_enable_config"`
 	DenoDefaultPermissions string        `json:"deno_default_permissions"`
@@ -130,7 +135,7 @@ var imagingStartCapture = nativeImagingCapture
 
 // imagingCapture runs a granted capture; run is nil for a legacy grant. The
 // hook phases sit around nativeImagingCapture, which starts the Linux child,
-// stages wbadmin or runs Time Machine before it returns.
+// takes the VSS snapshot, stages wbadmin or runs Time Machine before it returns.
 func (a *Agent) imagingCapture(ctx context.Context, t *imagingTransfer, run *imagingRun, capability *ImagingCapability, phase *string) error {
 	path := fmt.Sprintf("/api/v3/%s/imaging/", a.AgentID)
 	if err := run.runHooks("pre-backup"); err != nil {
@@ -140,8 +145,18 @@ func (a *Agent) imagingCapture(ctx context.Context, t *imagingTransfer, run *ima
 	if err != nil {
 		return err
 	}
-	*capability = a.imagingProbe(ctx)
-	if c := *capability; !c.Ready || m.Native.Method != c.Method || m.Native.DeviceUUID != c.DeviceUUID || m.Native.SourceID != c.SourceID {
+	if m.Native.Method == windowsVSSMethod && run != nil && run.claim.FileCheckSeed == "" {
+		return &imagingFinal{"failed", "The server sent no file check seed."}
+	}
+	// the claimed method is compared with its own fresh entry, which a
+	// device that switched methods no longer has
+	primary, all := a.imagingProbe(ctx)
+	*capability = primary
+	var c ImagingCapability
+	if i := slices.IndexFunc(all, func(x ImagingCapability) bool { return x.Method == m.Native.Method }); i >= 0 {
+		c = all[i]
+	}
+	if !c.Ready || m.Native.Method != c.Method || m.Native.DeviceUUID != c.DeviceUUID || m.Native.SourceID != c.SourceID {
 		if run != nil {
 			return &imagingFinal{"failed", "The backup source is no longer ready: " + cmp.Or(c.Reason, "The backup source changed.")}
 		}
@@ -177,7 +192,7 @@ func (a *Agent) imagingCapture(ctx context.Context, t *imagingTransfer, run *ima
 	err = run.runHooks("pre-snapshot")
 	if err == nil {
 		if run != nil {
-			m.Native.Priority = run.claim.RunConfig.Priority
+			m.Native.Priority, m.Native.run = run.claim.RunConfig.Priority, run
 		}
 		run.logf("Snapshot started.")
 		// the Linux start gives a typed nil with its error
@@ -199,7 +214,10 @@ func (a *Agent) imagingCapture(ctx context.Context, t *imagingTransfer, run *ima
 		return err
 	}
 	*phase = "upload"
-	run.setStep("transfer")
+	// a stream that reports its own steps is in scan or transfer already
+	if s, ok := stream.(interface{ Steps() bool }); !ok || !s.Steps() {
+		run.setStep("transfer")
+	}
 	run.logf("Transfer started.")
 	if err := t.upload(ctx, m, stream); err != nil {
 		var failed *imagingStreamError
@@ -257,6 +275,18 @@ func imagingBackoff(failures int) time.Duration {
 	return 5 * time.Minute << failures
 }
 
+// imagingFailures counts the polls that failed in a row; a run the dashboard
+// cancelled or the server ended is no failure.
+func imagingFailures(failures int, err error) int {
+	switch {
+	case err == nil:
+		return 0
+	case errors.Is(err, imagingCancelled), errors.Is(err, errImagingEnded):
+		return failures
+	}
+	return failures + 1
+}
+
 func (a *Agent) imagingLoop() {
 	a.imagingStarted()
 	go func() {
@@ -268,12 +298,11 @@ func (a *Agent) imagingLoop() {
 	failures := 0
 	for {
 		a.guard("NativeImaging", func() {
-			if err := a.RunImaging(); err != nil {
-				failures++
+			err := a.RunImaging()
+			if err != nil {
 				a.Logger.Debugln("Native imaging:", err)
-			} else {
-				failures = 0
 			}
+			failures = imagingFailures(failures, err)
 		})
 		select {
 		case <-time.After(imagingBackoff(failures)):

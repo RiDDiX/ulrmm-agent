@@ -58,6 +58,17 @@ type runFake struct {
 	refusal string
 	// onParts runs under the lock when a parts request arrives
 	onParts func()
+	// sparse: the cursor of a sparse method, an entry may skip blocks
+	sparse bool
+	seal   map[string]any
+}
+
+// attaches reports whether a block at index i continues the capture.
+func (f *runFake) attaches(i int) bool {
+	if f.sparse {
+		return int64(i)*imagingBlock >= f.offset
+	}
+	return int64(i)*imagingBlock == f.offset
 }
 
 func newRunFake(t *testing.T) *runFake {
@@ -142,7 +153,7 @@ func (f *runFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		if f.conflictOffset >= 0 || len(req.Parts) == 0 || int64(req.Parts[0].I) != f.offset/imagingBlock {
+		if f.conflictOffset >= 0 || len(req.Parts) == 0 || !f.sparse && int64(req.Parts[0].I) != f.offset/imagingBlock || f.sparse && !f.attaches(req.Parts[0].I) {
 			f.conflicts++
 			offset := f.offset
 			if f.conflictOffset >= 0 {
@@ -155,8 +166,8 @@ func (f *runFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		attached := 0
 		for _, p := range req.Parts {
 			// the server attaches only at the committed offset, as blocks.append_parts
-			if len(missing) == 0 && f.known[p.ID] && int64(p.I)*imagingBlock == f.offset {
-				f.offset += p.Size
+			if len(missing) == 0 && f.known[p.ID] && f.attaches(p.I) {
+				f.offset = int64(p.I)*imagingBlock + p.Size
 				attached++
 				continue
 			}
@@ -169,7 +180,9 @@ func (f *runFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		f.answer(w, 200, map[string]any{"attached": attached, "missing": missing, "offset": f.offset + f.skewOffset})
 	case "/part/":
-		if q.Get("i") != fmt.Sprint(f.offset/imagingBlock) {
+		var index int
+		fmt.Sscan(q.Get("i"), &index)
+		if !f.sparse && q.Get("i") != fmt.Sprint(f.offset/imagingBlock) || f.sparse && !f.attaches(index) {
 			w.WriteHeader(http.StatusConflict)
 			return
 		}
@@ -193,9 +206,15 @@ func (f *runFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			f.known[digest] = true
 			f.puts = append(f.puts, q.Get("i"))
 		}
-		f.offset += size
+		if f.sparse {
+			f.offset = int64(index)*imagingBlock + size
+		} else {
+			f.offset += size
+		}
 		w.WriteHeader(http.StatusNoContent)
 	case "/seal/":
+		f.seal = nil
+		json.Unmarshal(body, &f.seal)
 		w.WriteHeader(http.StatusAccepted)
 	}
 }
@@ -304,6 +323,7 @@ func flowRun(a *Agent, f *runFake, claim imagingClaim) error {
 func bareRun(a *Agent, claim imagingClaim) *imagingRun {
 	r := &imagingRun{a: a, claim: claim, done: make(chan struct{}), metered: make(chan struct{}), ended: make(chan struct{}), step: "snapshot"}
 	r.ctx, r.cancel = context.WithCancelCause(context.Background())
+	r.meterCtx, r.meterCancel = context.WithCancel(context.Background())
 	return r
 }
 
@@ -556,6 +576,8 @@ func TestFinalTable(t *testing.T) {
 	f = newRunFake(t)
 	r := bareRun(a, imagingClaim{Run: "r"})
 	r.t = f.transfer()
+	// this run has no meter
+	close(r.metered)
 	a.imaging.run = r
 	oldWait := imagingStopWait
 	imagingStopWait = 0
@@ -1159,6 +1181,44 @@ func TestStopDeadlineNoSecondFinal(t *testing.T) {
 	if status != "interrupted" || reason != "The agent service stopped." || at < 0 || got[len(got)-1] != "post-backup skipped" ||
 		hooks[at].(map[string]any)["stderr"] != "The agent service stopped while this hook ran; the script was left running." || patches[len(patches)-1]["final"] == nil {
 		t.Fatalf("final %s %q, hooks %v, patches %v", status, reason, got, patches)
+	}
+}
+
+// TestStopSendsNoPatchAfterFinal: the meter keeps its period while a
+// post-backup hook outlives the stop; nothing may follow the stop's final.
+func TestStopSendsNoPatchAfterFinal(t *testing.T) {
+	f := newRunFake(t)
+	stubImagingProbe(t)
+	a := flowAgent(t, f, nil)
+	imagingProgressEvery = 5 * time.Millisecond
+	entered, started, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	imagingStartCapture = func(ctx context.Context, _ ImagingCapability) (io.ReadCloser, error) {
+		close(entered)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	old, oldWait := imagingRunScript, imagingStopWait
+	imagingRunScript = func(_ *Agent, h imagingHook, _ bool, _ string) (string, string, int, error) {
+		close(started)
+		<-release
+		return "", "", 0, nil
+	}
+	imagingStopWait = 0
+	t.Cleanup(func() { imagingRunScript, imagingStopWait = old, oldWait })
+	done := make(chan error, 1)
+	go func() { done <- flowRun(a, f, imagingClaim{Hooks: []imagingHook{hook("post-backup", "D", "warn")}}) }()
+	<-entered
+	a.imagingCancel("run-1")
+	<-started
+	a.imagingServiceStop()
+	// the hook still runs for many meter periods after the final
+	time.Sleep(100 * time.Millisecond)
+	close(release)
+	<-done
+	_, _, patches := f.snapshot()
+	oneFinal(t, patches)
+	if patches[len(patches)-1]["final"] == nil {
+		t.Fatalf("%d PATCHes after the final", len(patches)-1-slices.IndexFunc(patches, func(p map[string]any) bool { return p["final"] != nil }))
 	}
 }
 

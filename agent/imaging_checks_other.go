@@ -5,6 +5,7 @@
 
 package agent
 
-func imagingOSChecks(_ string, _ int64, probe func() ImagingCapability) (ImagingCapability, []imagingCheck) {
-	return probe(), nil
+func imagingOSChecks(_ string, _ int64, probe func() (ImagingCapability, []ImagingCapability)) (ImagingCapability, []ImagingCapability, []imagingCheck) {
+	capability, all := probe()
+	return capability, all, nil
 }

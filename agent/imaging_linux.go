@@ -187,7 +187,7 @@ func linuxRunningImagingInventory(ctx context.Context, capability *ImagingCapabi
 	if err != nil {
 		return fmt.Errorf("read the source system's fstab: %w", err)
 	}
-	excluded, err := linuxImagingFstab(source.Children, sourceRoot.Name, string(fstab))
+	excluded, err := linuxImagingFstab(source.Children, sourceRoot.Name, string(fstab), true)
 	if err != nil {
 		return err
 	}
@@ -226,8 +226,9 @@ func linuxRunningImagingInventory(ctx context.Context, capability *ImagingCapabi
 	return errors.New("The Linux system disk has no supported stable /dev/disk/by-id identifier")
 }
 
-// linuxImagingFstab returns the fstab mounts the system disk image does not hold.
-func linuxImagingFstab(parts []linuxImagingBlock, root, fstab string) ([]string, error) {
+// linuxImagingFstab returns the fstab mounts the system disk image does not
+// hold; esp requires the FAT EFI system partition among them.
+func linuxImagingFstab(parts []linuxImagingBlock, root, fstab string, esp bool) ([]string, error) {
 	ids := make(map[string]linuxImagingBlock)
 	for _, part := range parts {
 		// Kernel names change on other hardware, so a system disk partition named that way is refused.
@@ -332,7 +333,7 @@ func linuxImagingFstab(parts []linuxImagingBlock, root, fstab string) ([]string,
 	if !ok {
 		efi = mounts["/efi"]
 	}
-	if efi.FSType != "vfat" || efi.PartType != "c12a7328-f81f-11d2-ba4b-00a0c93ec93b" {
+	if esp && (efi.FSType != "vfat" || efi.PartType != "c12a7328-f81f-11d2-ba4b-00a0c93ec93b") {
 		return nil, errors.New("Linux fstab must identify the FAT EFI system partition on the system disk")
 	}
 	return excluded, nil

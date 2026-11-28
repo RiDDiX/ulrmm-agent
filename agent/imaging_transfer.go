@@ -20,6 +20,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 const imagingBlock = 2 << 20
@@ -52,8 +54,12 @@ type imagingTransfer struct {
 	client *http.Client
 	retry  time.Duration
 	// set for a protocol-2 run: batch parts, throttle, network pause
-	run *imagingRun
+	run  *imagingRun
+	zstd *zstd.Encoder
 }
+
+// imagingZero is one block of zeros; a sparse method stores no such block.
+var imagingZero = make([]byte, imagingBlock)
 
 // openImaging uses the agent's TLS setup (pins and client certificate for the
 // RMM host, the custom CA) and, in internet mode, its proxy.
@@ -195,10 +201,16 @@ func (p imagingPart) path() string {
 }
 
 func (t *imagingTransfer) upload(ctx context.Context, m imagingManifest, source io.Reader) error {
+	sparse := imagingSparse(m.Native.Method)
+	// the single part/ request cannot leave a gap
+	if sparse && t.run == nil {
+		return errors.New("This backup method needs the current server.")
+	}
 	if _, _, e := t.requestRetry(ctx, "POST", "begin/", nil, ""); e != nil {
 		return e
 	}
 	sum := sha256.New()
+	var seal imagingSealV2
 	var size int64
 	window := 1
 	if t.run != nil {
@@ -223,16 +235,22 @@ func (t *imagingTransfer) upload(ctx context.Context, m imagingManifest, source 
 				return e
 			}
 			raw := bufs[len(parts)][:n]
-			h := sha256.Sum256(raw)
-			if m.Native.Method == linuxFilesMethod {
-				sum.Write(h[:])
-			} else {
-				sum.Write(raw)
-			}
 			size += int64(n)
-			parts = append(parts, imagingPart{index, raw, h, size})
 			index++
 			t.run.read(n)
+			if sparse && bytes.Equal(raw, imagingZero[:n]) {
+				continue
+			}
+			h := sha256.Sum256(raw)
+			switch {
+			case sparse:
+				seal.add(index-1, h)
+			case m.Native.Method == linuxFilesMethod:
+				sum.Write(h[:])
+			default:
+				sum.Write(raw)
+			}
+			parts = append(parts, imagingPart{index - 1, raw, h, size})
 		}
 		if len(parts) == 0 {
 			break
@@ -252,13 +270,17 @@ func (t *imagingTransfer) upload(ctx context.Context, m imagingManifest, source 
 	if s, ok := source.(interface{ SealFields() map[string]any }); ok {
 		maps.Copy(fields, s.SealFields())
 	}
+	if sparse {
+		digest, fields["parts"] = seal.sum(size), seal.parts
+	}
 	fields["sha256"], fields["size"] = digest, size
-	seal, _ := json.Marshal(fields)
-	_, _, err := t.requestRetry(ctx, "POST", "seal/", seal, "application/json")
+	body, _ := json.Marshal(fields)
+	_, _, err := t.requestRetry(ctx, "POST", "seal/", body, "application/json")
 	if err != nil {
 		// A connection can disappear after the server commits the manifest.
+		// A sparse digest covers the size, which a trailing gap keeps from the offset.
 		committed, e := t.manifest(ctx, m.Agent, m.Disk, "capture")
-		if e == nil && (committed.Status == "verifying" || committed.Status == "verified") && committed.Offset == size && committed.Hash == digest {
+		if e == nil && (committed.Status == "verifying" || committed.Status == "verified") && (committed.Offset == size || sparse) && committed.Hash == digest {
 			err = nil
 		}
 	}
@@ -302,6 +324,15 @@ func (t *imagingTransfer) put(ctx context.Context, m imagingManifest, p imagingP
 			return 0, err
 		}
 		payload = b.Bytes()
+	} else if m.Codec == "zstd" {
+		if t.zstd == nil {
+			z, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(3)), zstd.WithEncoderConcurrency(1), zstd.WithWindowSize(2<<20))
+			if err != nil {
+				return 0, err
+			}
+			t.zstd = z
+		}
+		payload = t.zstd.EncodeAll(p.raw, nil)
 	} else if m.Codec != "none" {
 		return 0, errors.New("unsupported imaging compression")
 	}
@@ -357,8 +388,9 @@ func (t *imagingTransfer) parts(ctx context.Context, m imagingManifest, parts []
 			}
 			return nil
 		}
-		k := answer.Missing[0] - parts[0].i
-		if k < 0 || k >= len(parts) {
+		// a sparse window has gaps between its indices
+		k := slices.IndexFunc(parts, func(p imagingPart) bool { return p.i == answer.Missing[0] })
+		if k < 0 {
 			return errors.New("the server named a block outside the batch")
 		}
 		if err := t.run.gate(); err != nil {
@@ -375,7 +407,7 @@ func (t *imagingTransfer) parts(ctx context.Context, m imagingManifest, parts []
 
 func (t *imagingTransfer) fetch(ctx context.Context, m imagingManifest, path string) error {
 	// Its digest covers block digests, not the stream this would write.
-	if m.Native.Method == linuxFilesMethod {
+	if m.Native.Method == linuxFilesMethod || m.Native.Method == windowsVSSMethod {
 		return errors.New("restore this point with the ULRMM recovery helper")
 	}
 	// The digest also names the partial file, so it must be plain hex.
