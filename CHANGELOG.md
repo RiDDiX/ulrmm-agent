@@ -1,5 +1,17 @@
 # Agent changelog
 
+## 1.28.11.2026 (2026-11-28)
+
+- native backup, Windows: new method without a staging disk. The agent takes one VSS snapshot of the system disk and the selected volumes, reads the used clusters of the NTFS volumes and streams them on the block grid with zstd; free clusters and, by default, the paging and hibernation files are sent as empty ranges
+- native backup, Windows: reports disks, partitions and volumes with kind and reason, and the readiness checks for the VSS services, shadow storage, BitLocker and the Windows build; automatic setup `safe` sets missing or too small shadow storage
+- native backup, Windows: hashes 32 files that the server chose from the snapshot's file table for the server's file check; compressed (WOF) and EFS files are never chosen
+- native backup, Windows: a cancel ends the run within seconds in every phase and removes the snapshot; after the last byte of the stream the snapshot is completed, not aborted
+- native backup, Linux: live backup of devices without UEFI (BIOS with MBR or GPT, firmware boot); the boot area and raw boot partitions go into the point
+- native backup, Linux: an MBR disk needs a disk signature to be ready; the reserve for the backup partition table is counted only for GPT
+- fixed: at a service stop during a backup the agent sent progress reports after the final report of the run, which could add a second hook result row (since 1.24.11.2026)
+- fixed: after a cancelled run the next poll came after 10 minutes instead of 5
+- new dependencies: www.velocidex.com/golang/go-ntfs 0.2.1; github.com/klauspost/compress is now a direct dependency
+
 ## 1.24.11.2026 (2026-11-24)
 
 - native backup: fetches its backup settings over the sealed channel, checks them and acknowledges each version; a refused version keeps the previous settings with automatic setup off and is checked again on each poll
