@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
@@ -232,21 +231,6 @@ func removeTrueNASInitTask() error {
 		}
 	}
 	return err
-}
-
-func restoreTrueNASMesh() error {
-	if healFileExists(nixMeshUnit) || !healFileExists(nixMeshAgentBin) {
-		return nil
-	}
-	if err := os.WriteFile(nixMeshUnit, []byte(trueNASMeshUnit()), 0o644); err != nil {
-		return err
-	}
-	for _, args := range [][]string{{"daemon-reload"}, {"enable", "--now", filepath.Base(nixMeshUnit)}} {
-		if out, err := healCmd(time.Minute, "systemctl", args...); err != nil {
-			return fmt.Errorf("systemctl %s: %v: %s", strings.Join(args, " "), err, out)
-		}
-	}
-	return nil
 }
 
 func (l linuxHeal) installDownload(path, mainPath string) error {

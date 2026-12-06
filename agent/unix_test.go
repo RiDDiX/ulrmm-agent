@@ -705,21 +705,129 @@ func TestMeshRecoverErr(t *testing.T) {
 	}
 	failed := errors.New("exit status 5")
 	for _, tc := range []struct {
+		goos    string
 		bin     bool
 		restart error
 		svc     bool
 		want    string
 	}{
-		{true, nil, true, "ok"},
-		{true, nil, false, "ok"},
-		{true, failed, true, "restart mesh agent: exit status 5"},
-		{true, failed, false, "mesh agent not installed, the agent cannot reinstall it on linux"},
-		{false, nil, true, "mesh agent not installed, the agent cannot reinstall it on linux"},
-		{false, nil, false, "mesh agent not installed, the agent cannot reinstall it on linux"},
+		{"linux", true, nil, true, "ok"},
+		{"linux", true, nil, false, "ok"},
+		{"linux", true, failed, true, "restart mesh agent: exit status 5"},
+		{"linux", true, failed, false, "register"},
+		{"darwin", true, failed, false, "register"},
+		{"linux", false, nil, true, "mesh agent not installed, the agent cannot reinstall it on linux"},
+		{"linux", false, nil, false, "mesh agent not installed, the agent cannot reinstall it on linux"},
+		{"darwin", false, failed, false, "mesh agent not installed, the agent cannot reinstall it on darwin"},
+		{"freebsd", true, failed, false, "mesh agent not installed, the agent cannot reinstall it on freebsd"},
+		{"freebsd", true, failed, true, "restart mesh agent: exit status 5"},
 	} {
-		got := errOK(meshRecoverErr("linux", tc.bin, tc.restart, tc.svc))
-		if got != tc.want {
-			t.Errorf("bin %v restart %v svc %v: %q", tc.bin, tc.restart, tc.svc, got)
+		register, err := meshRecoverErr(tc.goos, tc.bin, tc.restart, tc.svc)
+		got := errOK(err)
+		if register {
+			got = "register"
+			if err != nil {
+				got += " " + err.Error()
+			}
 		}
+		if got != tc.want {
+			t.Errorf("%s bin %v restart %v svc %v: %q", tc.goos, tc.bin, tc.restart, tc.svc, got)
+		}
+	}
+}
+
+func TestRegisterMeshRunsInstallerFromCopy(t *testing.T) {
+	a := testUpdateAgent()
+	a.UnixTmpDir = t.TempDir()
+	dir := t.TempDir()
+	a.MeshSystemEXE = filepath.Join(dir, "meshagent")
+	if err := os.WriteFile(a.MeshSystemEXE, []byte("mesh binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(a.MeshSystemEXE+".msh", []byte("MeshID=0x1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var argv, env []string
+	var bin, msh []byte
+	startCmd = func(c *exec.Cmd) error {
+		argv, env = c.Args, c.Env
+		bin, _ = os.ReadFile(c.Path)
+		msh, _ = os.ReadFile(c.Path + ".msh")
+		return errors.New("no mesh agent here")
+	}
+	defer func() { startCmd = (*exec.Cmd).Start }()
+
+	err := a.registerMesh([]string{"true"})
+	if err == nil || !strings.HasPrefix(err.Error(), "mesh service registration failed: meshagent -install: no mesh agent here") {
+		t.Fatalf("err %v", err)
+	}
+	if len(argv) != 3 || filepath.Dir(argv[0]) != a.UnixTmpDir || argv[1] != "-install" || argv[2] != "--installPath="+dir {
+		t.Fatalf("argv %q", argv)
+	}
+	if string(bin) != "mesh binary" || string(msh) != "MeshID=0x1" {
+		t.Fatalf("copy %q msh %q", bin, msh)
+	}
+	if left, _ := os.ReadDir(a.UnixTmpDir); len(left) != 0 {
+		t.Fatalf("temp files left: %v", left)
+	}
+	if runtime.GOOS == "linux" {
+		want := []string{"LC_ALL=en_US.UTF-8", "LANGUAGE=en_US", "XAUTHORITY=foo", "DISPLAY=bar"}
+		if len(env) < len(want) || !reflect.DeepEqual(env[len(env)-len(want):], want) {
+			t.Fatalf("env tail %q", env)
+		}
+	}
+}
+
+func TestRegisterMeshRestartsAfterInstall(t *testing.T) {
+	a := testUpdateAgent()
+	a.UnixTmpDir = t.TempDir()
+	a.MeshSystemEXE = filepath.Join(t.TempDir(), "meshagent")
+	if err := os.WriteFile(a.MeshSystemEXE, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.registerMesh([]string{"true"}); err != nil {
+		t.Fatalf("install and restart: %v", err)
+	}
+	err := a.registerMesh([]string{"false"})
+	if err == nil || !strings.HasPrefix(err.Error(), "mesh service registration failed: false: exit status 1") {
+		t.Fatalf("restart after install: %v", err)
+	}
+}
+
+// a unit systemd knows outside the known path is a restart error, not a register
+func TestMeshServiceKnownAsksSystemd(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("systemd is Linux")
+	}
+	dir := t.TempDir()
+	unit := filepath.Join(dir, "meshagent.service")
+	systemctl := filepath.Join(dir, "systemctl")
+	t.Setenv("PATH", dir)
+	for _, tc := range []struct {
+		script string
+		want   bool
+	}{
+		{"#!/bin/sh\necho 'No files found for meshagent.service.' >&2\nexit 1\n", false},
+		{"#!/bin/sh\n[ \"$*\" = \"cat meshagent.service\" ]\n", true},
+	} {
+		if err := os.WriteFile(systemctl, []byte(tc.script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if got := meshServiceKnown("linux", unit); got != tc.want {
+			t.Errorf("%q: %v", tc.script, got)
+		}
+		if meshServiceKnown("darwin", unit) {
+			t.Error("darwin asked systemd")
+		}
+	}
+	register, err := meshRecoverErr("linux", true, errors.New("exit status 1"), meshServiceKnown("linux", unit))
+	if register || err == nil || err.Error() != "restart mesh agent: exit status 1" {
+		t.Fatalf("register %v err %v", register, err)
+	}
+	if err := os.WriteFile(unit, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !meshServiceKnown("darwin", unit) {
+		t.Error("file present")
 	}
 }

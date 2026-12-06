@@ -273,6 +273,21 @@ WantedBy=multi-user.target
 `, nixMeshDir, nixMeshAgentBin)
 }
 
+func restoreTrueNASMesh() error {
+	if healFileExists(nixMeshUnit) || !healFileExists(nixMeshAgentBin) {
+		return nil
+	}
+	if err := os.WriteFile(nixMeshUnit, []byte(trueNASMeshUnit()), 0o644); err != nil {
+		return err
+	}
+	for _, args := range [][]string{{"daemon-reload"}, {"enable", "--now", filepath.Base(nixMeshUnit)}} {
+		if out, err := healCmd(time.Minute, "systemctl", args...); err != nil {
+			return fmt.Errorf("systemctl %s: %v: %s", strings.Join(args, " "), err, out)
+		}
+	}
+	return nil
+}
+
 // TrueNAS keeps its version in the middleware manifest
 func trueNASVersion() string {
 	var m struct {
@@ -901,9 +916,14 @@ func (a *Agent) RecoverMesh() error {
 		if out, rerr = healCmd(time.Minute, argv[0], argv[1:]...); rerr != nil {
 			a.Logger.Errorln("RecoverMesh():", rerr, strings.TrimSpace(out))
 		}
+	}
+	register, err := meshRecoverErr(runtime.GOOS, bin, rerr, meshServiceKnown(runtime.GOOS, svc))
+	if register {
+		err = a.registerMesh(argv)
+	}
+	if bin {
 		a.SyncMeshNodeID(true)
 	}
-	err := meshRecoverErr(runtime.GOOS, bin, rerr, healFileExists(svc))
 	if err != nil {
 		a.Logger.Errorln("RecoverMesh():", err)
 	}
@@ -921,18 +941,92 @@ func meshRestartCmd(goos string) ([]string, string) {
 	return []string{"systemctl", "restart", "meshagent.service"}, nixMeshUnit
 }
 
-// A unit outside the known path still gets its restart; only a failed one
-// without the service file counts as missing. A missing mesh agent stays an
-// error: its download needs an installer token, which an enrolled agent no
-// longer has.
-func meshRecoverErr(goos string, bin bool, restartErr error, svc bool) error {
+// A restart that works is ok, even for a unit outside the known path. A
+// binary whose service file is gone is registered again on Linux and macOS:
+// the old agent's uninstall removes the meshagent service, which this mesh
+// agent shares by name, and leaves the binary and its identity; elsewhere it
+// counts as missing. A missing mesh agent stays an error: its download needs
+// an installer token, which an enrolled agent no longer has.
+func meshRecoverErr(goos string, bin bool, restartErr error, svc bool) (register bool, err error) {
 	switch {
 	case bin && restartErr == nil:
-		return nil
+		return false, nil
+	case bin && !svc && (goos == "linux" || goos == "darwin"):
+		return true, nil
 	case !bin || !svc:
-		return fmt.Errorf("mesh agent not installed, the agent cannot reinstall it on %s", goos)
+		return false, fmt.Errorf("mesh agent not installed, the agent cannot reinstall it on %s", goos)
 	}
-	return fmt.Errorf("restart mesh agent: %w", restartErr)
+	return false, fmt.Errorf("restart mesh agent: %w", restartErr)
+}
+
+// systemd also knows a unit outside the known path
+func meshServiceKnown(goos, file string) bool {
+	if healFileExists(file) {
+		return true
+	}
+	if goos != "linux" {
+		return false
+	}
+	_, err := healCmd(10*time.Second, "systemctl", "cat", filepath.Base(file))
+	return err == nil
+}
+
+// registerMesh registers the mesh service the way the install did, then
+// restarts it: the mesh installer can exit 0 without having written its unit.
+func (a *Agent) registerMesh(restart []string) error {
+	var err error
+	if onTrueNAS {
+		err = restoreTrueNASMesh()
+	} else {
+		err = a.reinstallMesh()
+	}
+	if err == nil {
+		var out string
+		if out, err = healCmd(time.Minute, restart[0], restart[1:]...); err != nil {
+			err = fmt.Errorf("%s: %v %s", strings.Join(restart, " "), err, strings.TrimSpace(out))
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("mesh service registration failed: %w", err)
+	}
+	return nil
+}
+
+// The mesh installer copies itself into the install path, so it runs from a
+// copy, as in the install.
+func (a *Agent) reinstallMesh() error {
+	f, err := createNixTmpFile(a.UnixTmpDir)
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	f.Close()
+	defer os.Remove(tmp)
+	defer os.Remove(tmp + ".msh")
+	if err := copyFile(a.MeshSystemEXE, tmp); err != nil {
+		return err
+	}
+	// the settings, should the binary not carry them
+	_ = copyFile(a.MeshSystemEXE+".msh", tmp+".msh")
+	if err := os.Chmod(tmp, 0o755); err != nil {
+		return err
+	}
+	opts := a.NewCMDOpts()
+	opts.IsScript = true
+	opts.Shell = tmp
+	opts.Args = []string{"-install", "--installPath=" + filepath.Dir(a.MeshSystemEXE)}
+	if runtime.GOOS == "linux" {
+		// as the server's install script runs it
+		opts.EnvVars = []string{"LC_ALL=en_US.UTF-8", "LANGUAGE=en_US", "XAUTHORITY=foo", "DISPLAY=bar"}
+	}
+	if out := a.CmdV2(opts); out.Status.Exit != 0 {
+		err := out.Status.Error
+		if err == nil {
+			err = fmt.Errorf("exit status %d", out.Status.Exit)
+		}
+		return fmt.Errorf("meshagent -install: %v %s", err, strings.TrimSpace(out.Stderr))
+	}
+	return nil
 }
 
 // Arms Wake-on-LAN where the system allows it, then sleeps.
