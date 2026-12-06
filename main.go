@@ -21,7 +21,7 @@ import (
 
 var (
 	// the server build reads this line: keep it `version = "X.DD.MM.YYYY"`
-	version = "1.28.11.2026"
+	version = "1.06.12.2026"
 	log     = logrus.New()
 )
 

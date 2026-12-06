@@ -26,7 +26,7 @@
   !define MyAppName "UniversalLocal RMM Agent"
 !endif
 !ifndef MyAppVersion
-  !define MyAppVersion "1.28.11.2026"
+  !define MyAppVersion "1.06.12.2026"
 !endif
 ; file version is four numbers max: YYYY.M.D.X
 !ifndef MyAppNumVersion

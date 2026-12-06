@@ -1,5 +1,9 @@
 # Agent changelog
 
+## 1.06.12.2026 (2026-12-06)
+
+- Linux, macOS: Mesh repair registers the Mesh service again when the Mesh agent binary is still there but its service is gone, as after the old agent was removed during a migration; the device keeps its Mesh identity. Before, the repair ended with "mesh agent not installed". On TrueNAS it writes its unit again. A missing binary is still reported as not installed
+
 ## 1.28.11.2026 (2026-11-28)
 
 - native backup, Windows: new method without a staging disk. The agent takes one VSS snapshot of the system disk and the selected volumes, reads the used clusters of the NTFS volumes and streams them on the block grid with zstd; free clusters and, by default, the paging and hibernation files are sent as empty ranges
