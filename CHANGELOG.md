@@ -1,5 +1,13 @@
 # Agent changelog
 
+## 1.14.12.2026 (2026-12-14)
+
+- native backup: parallel upload when the server offers it (server 1.14.12.2026 or later). One reader feeds up to 4 workers that hash and compress (2 at background priority); the server is asked in batches which blocks it already holds, and the missing ones go out over several upload streams at once. The server sets the number of streams, the blocks held in memory and the batch size; the reader waits when that many blocks are not attached yet, so memory stays bounded. A block is attached only after its upload was accepted
+- native backup: older servers, points in internal network mode and a server whose upload service does not answer keep the serial upload, unchanged; the run log says why when the reason is not an older server
+- native backup: the parallel upload compresses zstd with the level of the backup settings (0 means 3); the serial upload keeps level 3
+- native backup: the run report of a parallel upload carries the time spent per stage (read, hash and compress, lookup, upload, reader waiting, bandwidth limit) and the number of workers and streams. All streams share the bandwidth limit, and time spent waiting for it does not count against the request timeout
+- native backup: a run that ends starts again at the first block with a new snapshot; blocks the server already holds are found and not sent again
+
 ## 1.06.12.2026 (2026-12-06)
 
 - Linux, macOS: Mesh repair registers the Mesh service again when the Mesh agent binary is still there but its service is gone, as after the old agent was removed during a migration; the device keeps its Mesh identity. Before, the repair ended with "mesh agent not installed". On TrueNAS it writes its unit again. A missing binary is still reported as not installed

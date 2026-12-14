@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -119,6 +120,10 @@ type imagingRun struct {
 	netSince, batterySince   time.Time
 	// the stream length the source announced, 0 while unknown
 	expectedBytes int64
+	// set by a parallel upload; 0 is the serial path
+	streams, workers int
+	// stage times of the parallel upload in nanoseconds
+	nsRead, nsPack, nsLookup, nsUpload, nsWait, nsThrottle atomic.Int64
 }
 
 func (a *Agent) imagingRunStart(ctx context.Context, claim imagingClaim, t *imagingTransfer) *imagingRun {
@@ -282,6 +287,14 @@ func (r *imagingRun) body(final *imagingFinal, onlyLogHooks bool) (map[string]an
 		"rate": rate, "eta": nil, "expected_bytes": nil, "dedup_permille": dedup, "compression_permille": compression}
 	if r.expectedBytes > 0 {
 		b["counters"].(map[string]any)["expected_bytes"] = r.expectedBytes
+	}
+	if r.workers > 0 {
+		c := b["counters"].(map[string]any)
+		for key, ns := range map[string]*atomic.Int64{"ms_read": &r.nsRead, "ms_pack": &r.nsPack, "ms_lookup": &r.nsLookup,
+			"ms_upload": &r.nsUpload, "ms_wait": &r.nsWait, "ms_throttle": &r.nsThrottle} {
+			c[key] = ns.Load() / int64(time.Millisecond)
+		}
+		c["streams"], c["workers"] = r.streams, r.workers
 	}
 	if final != nil {
 		b["final"] = imagingFinal{final.Status, sdioCut(strings.TrimSpace(final.Reason), imagingReasonMax)}
@@ -632,8 +645,9 @@ func (r *imagingRun) battery() {
 	}
 }
 
-// gate holds the upload while the run pauses on battery.
-func (r *imagingRun) gate() error {
+// gate holds the upload while the run pauses on battery. ctx ends the wait
+// too: a parallel upload whose other stage failed.
+func (r *imagingRun) gate(ctx context.Context) error {
 	if r == nil {
 		return nil
 	}
@@ -647,6 +661,8 @@ func (r *imagingRun) gate() error {
 		select {
 		case <-r.ctx.Done():
 			return context.Cause(r.ctx)
+		case <-ctx.Done():
+			return context.Cause(ctx)
 		case <-time.After(imagingGateEvery):
 		}
 	}
@@ -673,15 +689,19 @@ func (r *imagingRun) window() {
 }
 
 // charge takes n bytes from the bandwidth limit and waits for the deficit.
+// All streams of a run share the bucket.
 func (r *imagingRun) charge(ctx context.Context, n int) error {
 	if r == nil {
 		return nil
 	}
 	now := time.Now()
+	r.mu.Lock()
 	wait := r.bucket.take(now, n, int64(imagingThrottleKbps(r.claim.RunConfig.Throttle, now))*125)
+	r.mu.Unlock()
 	if wait <= 0 {
 		return nil
 	}
+	r.nsThrottle.Add(int64(wait))
 	select {
 	case <-ctx.Done():
 		return context.Cause(ctx)

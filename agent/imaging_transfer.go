@@ -5,6 +5,7 @@ package agent
 
 import (
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -73,7 +74,8 @@ func openImaging(g imagingGrant, iface string, a *Agent) (*imagingTransfer, erro
 	}
 	// Internal connections stay bound to the verified tunnel interface, so a
 	// reused connection cannot move to another route.
-	tr := &http.Transport{TLSClientConfig: a.tlsFor(u.Hostname()), DisableCompression: true, IdleConnTimeout: 90 * time.Second}
+	// the parallel upload keeps up to 16 streams, the lookup and the meter open
+	tr := &http.Transport{TLSClientConfig: a.tlsFor(u.Hostname()), DisableCompression: true, IdleConnTimeout: 90 * time.Second, MaxIdleConnsPerHost: 18}
 	switch g.Mode {
 	case "internal":
 		tr.DialContext, e = imagingDialContext(iface)
@@ -107,15 +109,20 @@ func (e *imagingStatusError) Error() string {
 }
 
 func (t *imagingTransfer) request(ctx context.Context, method, path string, body []byte, content string) ([]byte, int, error) {
-	req, e := http.NewRequestWithContext(ctx, method, t.grant.URL+path, bytes.NewReader(body))
+	return t.do(ctx, t.client, method, t.grant.URL+path, t.grant.Token, path, body, content)
+}
+
+// do sends one request with its bearer token; path names it in an error.
+func (t *imagingTransfer) do(ctx context.Context, client *http.Client, method, target, token, path string, body []byte, content string) ([]byte, int, error) {
+	req, e := http.NewRequestWithContext(ctx, method, target, bytes.NewReader(body))
 	if e != nil {
 		return nil, 0, e
 	}
-	req.Header.Set("Authorization", "Bearer "+t.grant.Token)
+	req.Header.Set("Authorization", "Bearer "+token)
 	if content != "" {
 		req.Header.Set("Content-Type", content)
 	}
-	r, e := t.client.Do(req)
+	r, e := client.Do(req)
 	if e != nil {
 		return nil, 0, e
 	}
@@ -129,13 +136,14 @@ func (t *imagingTransfer) request(ctx context.Context, method, path string, body
 		e = errors.New("oversized imaging response")
 	}
 	if e == nil && (r.StatusCode < 200 || r.StatusCode >= 300) {
-		var problem struct{ Detail string }
+		var problem struct{ Detail, Reason string }
 		var list []string
 		// some refusals are a JSON list of messages
 		if json.Unmarshal(data, &problem) != nil && json.Unmarshal(data, &list) == nil && len(list) > 0 {
 			problem.Detail = list[0]
 		}
-		e = &imagingStatusError{path, r.StatusCode, problem.Detail}
+		// the store service answers with a reason code
+		e = &imagingStatusError{path, r.StatusCode, cmp.Or(problem.Detail, imagingIngestReasons[problem.Reason], problem.Reason)}
 	}
 	return data, r.StatusCode, e
 }
@@ -148,10 +156,18 @@ func imagingTemporary(status int) bool {
 // requestRetry repeats a request that got no answer or a temporary server
 // error. After the tries a run waits in its network pause and tries again.
 func (t *imagingTransfer) requestRetry(ctx context.Context, method, path string, body []byte, content string) ([]byte, int, error) {
+	return t.retrying(ctx, true, func() ([]byte, int, error) { return t.request(ctx, method, path, body, content) })
+}
+
+// retrying: with back, an answer ends the network pause. A token renewal
+// does not; the upload it serves does.
+func (t *imagingTransfer) retrying(ctx context.Context, back bool, send func() ([]byte, int, error)) ([]byte, int, error) {
 	for attempt := 0; ; attempt++ {
-		data, status, err := t.request(ctx, method, path, body, content)
+		data, status, err := send()
 		if err == nil || !imagingTemporary(status) {
-			t.run.netBack()
+			if back {
+				t.run.netBack()
+			}
 			return data, status, err
 		}
 		if ctx.Err() != nil || attempt >= 4 && t.run == nil {
@@ -212,57 +228,69 @@ func (t *imagingTransfer) upload(ctx context.Context, m imagingManifest, source 
 	sum := sha256.New()
 	var seal imagingSealV2
 	var size int64
-	window := 1
-	if t.run != nil {
-		window = imagingPartsWindow
-	}
-	bufs := make([][]byte, window)
-	for index, eof := 0, false; !eof; {
-		var parts []imagingPart
-		for len(parts) < window {
-			if e := t.run.gate(); e != nil {
-				return e
-			}
-			if bufs[len(parts)] == nil {
-				bufs[len(parts)] = make([]byte, imagingBlock)
-			}
-			n, e := io.ReadFull(source, bufs[len(parts)])
-			if e == io.EOF {
-				eof = true
-				break
-			}
-			if e != nil && e != io.ErrUnexpectedEOF {
-				return e
-			}
-			raw := bufs[len(parts)][:n]
-			size += int64(n)
-			index++
-			t.run.read(n)
-			if sparse && bytes.Equal(raw, imagingZero[:n]) {
-				continue
-			}
-			h := sha256.Sum256(raw)
-			switch {
-			case sparse:
-				seal.add(index-1, h)
-			case m.Native.Method == linuxFilesMethod:
-				sum.Write(h[:])
-			default:
-				sum.Write(raw)
-			}
-			parts = append(parts, imagingPart{index - 1, raw, h, size})
-		}
-		if len(parts) == 0 {
-			break
-		}
-		var err error
-		if t.run != nil {
-			err = t.parts(ctx, m, parts)
-		} else {
-			err = t.part(ctx, m, parts[0])
-		}
+	// A run that ends starts again at the first block with a new snapshot: the
+	// old snapshot is gone, so earlier blocks may have changed. The lookup finds
+	// the blocks the server holds, which costs reading and hashing only, so no
+	// local checkpoint is kept.
+	if in := t.ingest(ctx); in != nil {
+		n, err := t.pipeline(ctx, m, source, *in, sum, &seal)
 		if err != nil {
 			return err
+		}
+		size = n
+	} else {
+		window := 1
+		if t.run != nil {
+			window = imagingPartsWindow
+		}
+		bufs := make([][]byte, window)
+		for index, eof := 0, false; !eof; {
+			var parts []imagingPart
+			for len(parts) < window {
+				if e := t.run.gate(ctx); e != nil {
+					return e
+				}
+				if bufs[len(parts)] == nil {
+					bufs[len(parts)] = make([]byte, imagingBlock)
+				}
+				n, e := io.ReadFull(source, bufs[len(parts)])
+				if e == io.EOF {
+					eof = true
+					break
+				}
+				if e != nil && e != io.ErrUnexpectedEOF {
+					return e
+				}
+				raw := bufs[len(parts)][:n]
+				size += int64(n)
+				index++
+				t.run.read(n)
+				if sparse && bytes.Equal(raw, imagingZero[:n]) {
+					continue
+				}
+				h := sha256.Sum256(raw)
+				switch {
+				case sparse:
+					seal.add(index-1, h)
+				case m.Native.Method == linuxFilesMethod:
+					sum.Write(h[:])
+				default:
+					sum.Write(raw)
+				}
+				parts = append(parts, imagingPart{index - 1, raw, h, size})
+			}
+			if len(parts) == 0 {
+				break
+			}
+			var err error
+			if t.run != nil {
+				err = t.parts(ctx, m, parts)
+			} else {
+				err = t.part(ctx, m, parts[0])
+			}
+			if err != nil {
+				return err
+			}
 		}
 	}
 	digest := hex.EncodeToString(sum.Sum(nil))
@@ -325,6 +353,7 @@ func (t *imagingTransfer) put(ctx context.Context, m imagingManifest, p imagingP
 		}
 		payload = b.Bytes()
 	} else if m.Codec == "zstd" {
+		// level 3 on purpose: the serial path stays as old agents send (contract 3.5)
 		if t.zstd == nil {
 			z, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(3)), zstd.WithEncoderConcurrency(1), zstd.WithWindowSize(2<<20))
 			if err != nil {
@@ -393,7 +422,7 @@ func (t *imagingTransfer) parts(ctx context.Context, m imagingManifest, parts []
 		if k < 0 {
 			return errors.New("the server named a block outside the batch")
 		}
-		if err := t.run.gate(); err != nil {
+		if err := t.run.gate(ctx); err != nil {
 			return err
 		}
 		status, err = t.put(ctx, m, parts[k])

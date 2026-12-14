@@ -5,6 +5,7 @@ package agent
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -31,6 +32,7 @@ import (
 // runFake is a transfer server for protocol-2 runs. It records every
 // request and progress body and keeps the committed offset like the server.
 type runFake struct {
+	t        *testing.T
 	mu       sync.Mutex
 	srv      *httptest.Server
 	manifest imagingManifest
@@ -61,6 +63,31 @@ type runFake struct {
 	// sparse: the cursor of a sparse method, an entry may skip blocks
 	sparse bool
 	seal   map[string]any
+	// parts is "index:id" of every attached part in order
+	parts []string
+	// ingest answers POST ingest/ with grant n when set; nil is a server without it
+	ingest       func(n int) map[string]any
+	ingestStatus int
+	grants       int
+	// the store service: the valid token, the PUTs it answered and the
+	// payload sizes it got per block id
+	storeToken string
+	stores     []string
+	payloads   map[string][]byte
+	inflight   map[string]int
+	// most PUTs open at once
+	concurrent, peak int
+	// onStore answers a PUT with a status and reason when it gives one; it
+	// runs outside the lock
+	onStore func(id, token string) (int, string)
+	// strict: no block may be named in parts/ while its upload is open
+	strict bool
+	// exact: parts/ names every block of the batch the store lacks in
+	// unknown, as a current server does
+	exact bool
+	// statsStatus answers the probe of the store service when set; -1 drops
+	// the connection
+	statsStatus int
 }
 
 // attaches reports whether a block at index i continues the capture.
@@ -72,7 +99,7 @@ func (f *runFake) attaches(i int) bool {
 }
 
 func newRunFake(t *testing.T) *runFake {
-	f := &runFake{known: map[string]bool{}, conflictOffset: -1}
+	f := &runFake{t: t, known: map[string]bool{}, conflictOffset: -1, payloads: map[string][]byte{}, inflight: map[string]int{}}
 	f.manifest = imagingManifest{Image: "point", Agent: "agent", Direction: "capture", Mode: "internet", Codec: "none", Native: ImagingCapability{Method: "m"}}
 	f.srv = httptest.NewTLSServer(f)
 	t.Cleanup(f.srv.Close)
@@ -90,9 +117,28 @@ func (f *runFake) answer(w http.ResponseWriter, status int, v any) {
 
 func (f *runFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
+	if id, ok := strings.CutPrefix(r.URL.Path, "/imaging/ingest/x/block/"); ok {
+		f.store(w, r, id, body)
+		return
+	}
 	path := strings.TrimPrefix(r.URL.Path, "/imaging/transfers/x")
 	f.mu.Lock()
 	f.requests = append(f.requests, r.Method+" "+path)
+	if path == "/ingest/" {
+		f.grants++
+		n, answer, status := f.grants, f.ingest, f.ingestStatus
+		f.mu.Unlock()
+		if answer == nil || status != 0 {
+			w.WriteHeader(cmp.Or(status, http.StatusNotFound))
+			return
+		}
+		a := answer(n)
+		f.mu.Lock()
+		f.storeToken, _ = a["token"].(string)
+		f.mu.Unlock()
+		f.answer(w, http.StatusOK, a)
+		return
+	}
 	if path == "/progress/" {
 		var b map[string]any
 		json.Unmarshal(body, &b)
@@ -133,7 +179,7 @@ func (f *runFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.Write([]byte(f.refusal))
 			return
 		}
-		f.offset = 0
+		f.offset, f.parts = 0, nil
 		w.WriteHeader(http.StatusNoContent)
 	case "/parts/":
 		var req struct {
@@ -145,6 +191,11 @@ func (f *runFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		json.Unmarshal(body, &req)
 		f.batches = append(f.batches, len(req.Parts))
+		for _, p := range req.Parts {
+			if f.strict && f.inflight[p.ID] > 0 {
+				f.t.Errorf("block %d named in parts/ while its upload is open", p.I)
+			}
+		}
 		if f.onParts != nil {
 			f.onParts()
 		}
@@ -168,6 +219,7 @@ func (f *runFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// the server attaches only at the committed offset, as blocks.append_parts
 			if len(missing) == 0 && f.known[p.ID] && f.attaches(p.I) {
 				f.offset = int64(p.I)*imagingBlock + p.Size
+				f.parts = append(f.parts, fmt.Sprintf("%d:%s", p.I, p.ID))
 				attached++
 				continue
 			}
@@ -178,7 +230,28 @@ func (f *runFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusBadGateway)
 			return
 		}
-		f.answer(w, 200, map[string]any{"attached": attached, "missing": missing, "offset": f.offset + f.skewOffset})
+		answer := map[string]any{"attached": attached, "missing": missing, "offset": f.offset + f.skewOffset}
+		if f.exact {
+			unknown := []int{}
+			for _, p := range req.Parts {
+				if !f.known[p.ID] {
+					unknown = append(unknown, p.I)
+				}
+			}
+			answer["unknown"] = unknown
+		}
+		f.answer(w, 200, answer)
+	case "/imaging/ingest/x/stats":
+		if f.statsStatus < 0 {
+			conn, _, _ := w.(http.Hijacker).Hijack()
+			conn.Close()
+			return
+		}
+		status := cmp.Or(f.statsStatus, http.StatusOK)
+		if r.Header.Get("Authorization") != "Bearer "+f.storeToken {
+			status = http.StatusUnauthorized
+		}
+		f.answer(w, status, map[string]int{"blocks": 0})
 	case "/part/":
 		var index int
 		fmt.Sscan(q.Get("i"), &index)
@@ -211,6 +284,7 @@ func (f *runFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		} else {
 			f.offset += size
 		}
+		f.parts = append(f.parts, q.Get("i")+":"+digest)
 		w.WriteHeader(http.StatusNoContent)
 	case "/seal/":
 		f.seal = nil
@@ -775,7 +849,7 @@ func TestBatteryDeferAndPause(t *testing.T) {
 		t.Fatalf("on battery: %v %v", body["state"], body["pause_reason"])
 	}
 	passed := make(chan error, 1)
-	go func() { passed <- r.gate() }()
+	go func() { passed <- r.gate(context.Background()) }()
 	select {
 	case <-passed:
 		t.Fatal("the upload went on during a battery pause")
