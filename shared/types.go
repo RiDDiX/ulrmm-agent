@@ -216,14 +216,15 @@ type EventEntry struct {
 }
 
 type InstalledApp struct {
-	Title        string `json:"name"`
-	Ver          string `json:"version"`
-	Vendor       string `json:"publisher"`
-	Installed    string `json:"install_date"`
-	SizeText     string `json:"size"`
-	Origin       string `json:"source"`
-	Path         string `json:"location"`
-	UninstallCmd string `json:"uninstall"`
+	Title             string `json:"name"`
+	Ver               string `json:"version"`
+	Vendor            string `json:"publisher"`
+	Installed         string `json:"install_date"`
+	SizeText          string `json:"size"`
+	Origin            string `json:"source"`
+	Path              string `json:"location"`
+	UninstallCmd      string `json:"uninstall"`
+	QuietUninstallCmd string `json:"quiet_uninstall,omitempty"`
 }
 
 // UnixService leaves OnBoot and MainPID nil (msgpack nil) when unknown.

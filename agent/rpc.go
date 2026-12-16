@@ -611,8 +611,7 @@ func positiveTimeout(t int) int {
 	return t
 }
 
-// windowsShell: rawcmd and task commands on Windows run through cmd or
-// powershell only.
+// windowsShell lists the interpreters shared by rawcmd and task commands.
 func windowsShell(shell string) bool {
 	return shell == "cmd" || shell == "powershell"
 }
@@ -629,7 +628,7 @@ func (a *Agent) rpcRawCmd(r *rpcReq) {
 
 	var result string
 	if runtime.GOOS == "windows" {
-		if !windowsShell(shell) {
+		if shell != "uninstall" && !windowsShell(shell) {
 			result = fmt.Sprintf("unsupported shell: %s", shell)
 		} else {
 			out, _ := CMDShell(shell, command, timeout, p.RunAsUser, p.Stream, &a.AgentID, &cmdID, r.nc)

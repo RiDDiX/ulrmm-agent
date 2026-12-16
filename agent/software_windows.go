@@ -84,6 +84,7 @@ func readUninstallEntry(k registry.Key) (uninstallEntry, bool) {
 	e.source = str("InstallSource")
 	e.location = str("InstallLocation")
 	e.uninstall = str("UninstallString")
+	e.quietUninstall = str("QuietUninstallString")
 	if size, _, err := k.GetIntegerValue("EstimatedSize"); err == nil {
 		e.sizeKiB = size
 	}

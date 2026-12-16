@@ -17,21 +17,22 @@ import (
 
 // Values of one Uninstall subkey.
 type uninstallEntry struct {
-	name, version, publisher, installDate string
-	source, location, uninstall           string
-	sizeKiB                               uint64
+	name, version, publisher, installDate       string
+	source, location, uninstall, quietUninstall string
+	sizeKiB                                     uint64
 }
 
 func (e uninstallEntry) record() rmm.InstalledApp {
 	return rmm.InstalledApp{
-		Title:        CleanString(e.name),
-		Ver:          CleanString(e.version),
-		Vendor:       CleanString(e.publisher),
-		Installed:    softwareInstallDate(e.installDate),
-		SizeText:     ByteCountSI(e.sizeKiB * 1024),
-		Origin:       CleanString(e.source),
-		Path:         CleanString(e.location),
-		UninstallCmd: CleanString(e.uninstall),
+		Title:             CleanString(e.name),
+		Ver:               CleanString(e.version),
+		Vendor:            CleanString(e.publisher),
+		Installed:         softwareInstallDate(e.installDate),
+		SizeText:          ByteCountSI(e.sizeKiB * 1024),
+		Origin:            CleanString(e.source),
+		Path:              CleanString(e.location),
+		UninstallCmd:      CleanString(e.uninstall),
+		QuietUninstallCmd: CleanString(e.quietUninstall),
 	}
 }
 

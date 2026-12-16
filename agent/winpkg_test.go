@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -35,11 +36,17 @@ func TestUninstallEntryRecord(t *testing.T) {
 		name: "7-Zip 19.00 (x64)\x00", version: "19.00", publisher: "Igor Pavlov",
 		installDate: "20190609", sizeKiB: 5324, location: `C:\Program Files\7-Zip\`,
 		uninstall: `"C:\Program Files\7-Zip\Uninstall.exe"`, source: "bad\xffutf8",
+		quietUninstall: `"%ProgramFiles%\7-Zip\Uninstall.exe" /S`,
 	}
 	want := rmm.InstalledApp{
 		Title: "7-Zip 19.00 (x64)", Ver: "19.00", Vendor: "Igor Pavlov",
 		Installed: "2019-6-09", SizeText: "5.2 MB", Origin: "badutf8",
 		Path: `C:\Program Files\7-Zip\`, UninstallCmd: `"C:\Program Files\7-Zip\Uninstall.exe"`,
+		QuietUninstallCmd: `"%ProgramFiles%\7-Zip\Uninstall.exe" /S`,
+	}
+	if runtime.GOOS == "windows" {
+		// 0xff is decoded using the machine's OEM code page on Windows.
+		want.Origin = CleanString(e.source)
 	}
 	if got := e.record(); got != want {
 		t.Errorf("got %+v\nwant %+v", got, want)

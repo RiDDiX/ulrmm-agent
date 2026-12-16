@@ -109,8 +109,30 @@ func CMD(exe string, args []string, timeout int) ([2]string, error) {
 	return [2]string{CleanString(stdout.String()), CleanString(stderr.String())}, nil
 }
 
+// env is what the uninstaller gets, for the variables in its command.
+func windowsCommand(shell, command string, env []string) ([]string, string, error) {
+	if shell != "uninstall" {
+		return cmdShellArgv(shell, command, getCMDExe(), getPowershellExe())
+	}
+	dir, err := windows.GetSystemDirectory()
+	if err != nil {
+		return nil, "", err
+	}
+	return uninstallArgv(command, dir, env, func(path string) error {
+		info, err := os.Stat(path)
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return errors.New("not a regular file")
+		}
+		return nil
+	})
+}
+
 // CMDShell runs a command line through cmd or powershell, for rawcmd, task
-// command actions and the power helpers. With stream set every output line
+// command actions and the power helpers. The shell "uninstall" starts a
+// registry uninstall command without one. With stream set every output line
 // also goes to <agentID>.cmdoutput.<cmdID>, then one done message with the
 // exit code. It returns the cleaned output and the wait or timeout error.
 func CMDShell(shell, command string, timeout int, runAsUser, stream bool, agentID, cmdID *string, nc *nats.Conn) ([2]string, error) {
@@ -121,15 +143,7 @@ func CMDShell(shell, command string, timeout int, runAsUser, stream bool, agentI
 	}
 	stdout, stderr := newCappedOutput(), newCappedOutput()
 	code, err := streamShell(publish, stdout, stderr, func(outW, errW io.Writer) (int, error) {
-		argv, rawLine, err := cmdShellArgv(shell, command, getCMDExe(), getPowershellExe())
-		if err != nil {
-			fmt.Fprint(errW, err.Error())
-			return -1, err
-		}
-		ctx, cancel := secondsCtx(timeout)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-		attr := &syscall.SysProcAttr{CmdLine: rawLine}
+		attr, env := &syscall.SysProcAttr{}, os.Environ()
 		if runAsUser {
 			tok, err := getUserToken()
 			if err != nil {
@@ -139,9 +153,31 @@ func CMDShell(shell, command string, timeout int, runAsUser, stream bool, agentI
 			defer tok.Close()
 			attr.Token = syscall.Token(tok.Token())
 			attr.CreationFlags |= windows.CREATE_NO_WINDOW
+			if shell == "uninstall" {
+				if env, err = tok.Token().Environ(false); err != nil {
+					fmt.Fprint(errW, err.Error())
+					return -1, err
+				}
+			}
 		}
+		argv, rawLine, err := windowsCommand(shell, command, env)
+		if err != nil {
+			fmt.Fprint(errW, err.Error())
+			return -1, err
+		}
+		attr.CmdLine = rawLine
+		ctx, cancel := secondsCtx(timeout)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 		cmd.SysProcAttr = attr
 		code, _, err := winExec(ctx, cmd, outW, errW)
+		if shell == "uninstall" {
+			if err != nil {
+				fmt.Fprintf(errW, "\nUninstall failed (%s): %v", argv[0], err)
+			} else {
+				fmt.Fprintf(outW, "\nUninstall exit code: %d", code)
+			}
+		}
 		return code, err
 	})
 	if err == nil && code != 0 {
