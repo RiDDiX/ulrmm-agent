@@ -1,5 +1,15 @@
 # Agent changelog
 
+## 1.16.12.2026 (2026-12-16)
+
+- backup: encrypted upload (AES-256-GCM per block) when the policy asks for it (server 1.16.12.2026 or later). Missing blocks go through a limited local buffer, 512 MiB by default, and an interrupted upload continues from its last checkpoint once the whole source was read
+- backup: new capture modes for a disk, a partition or selected files, through VSS on Windows, LVM, Btrfs, ZFS or a short freeze on Linux, and APFS snapshots on macOS
+- recovery: files pushed from the server are restored into a chosen folder, with skip, overwrite or rename on conflicts. Links and paths outside the folder are refused. Names with ":" or "\" work on Linux and macOS; Windows refuses them
+- recovery: new offline client `ulrmm-recovery` for recovery media. It compares blocks before writing, waits while the backup key is locked and retries after network errors
+- drivers: signed driver packages with a local check, rollback and a watchdog after the restart. The Windows driver is source only and not signed
+- recovery and driver downloads no longer end at the request timeout; they stop after 2 minutes without data
+- ending a process also ends its child processes reliably
+
 ## 1.14.12.2026 (2026-12-14)
 
 - native backup: parallel upload when the server offers it (server 1.14.12.2026 or later). One reader feeds up to 4 workers that hash and compress (2 at background priority); the server is asked in batches which blocks it already holds, and the missing ones go out over several upload streams at once. The server sets the number of streams, the blocks held in memory and the batch size; the reader waits when that many blocks are not attached yet, so memory stays bounded. A block is attached only after its upload was accepted
