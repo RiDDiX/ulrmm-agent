@@ -1,0 +1,60 @@
+; SPDX-FileCopyrightText: 2026 RiDDiX / Maximilian Hammerschmid
+; SPDX-License-Identifier: FSL-1.1-ALv2
+
+[Version]
+Signature="$Windows NT$"
+Class=Extension
+ClassGuid={e2f84ce7-8efa-411c-aa69-97454ca4cb57}
+ExtensionId={d2e7572a-3ca4-4828-af31-9e6508002f9b}
+Provider=%Provider%
+CatalogFile=ulrmmcbt.cat
+DriverVer=12/15/2026,1.0.0.1
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=Volumes,NTamd64.10.0...18362
+
+[Volumes.NTamd64.10.0...18362]
+%Filter%=Attach,ULRMM\CBTTestVolume
+
+[Attach.NT]
+CopyFiles=DriverFiles
+
+[DestinationDirs]
+DriverFiles=13
+
+[DriverFiles]
+ulrmmcbt.sys
+
+[SourceDisksNames]
+1=%Media%,,,
+
+[SourceDisksFiles]
+ulrmmcbt.sys=1
+
+[Attach.NT.Filters]
+AddFilter=ULRMMCBT,,Position
+
+[Position]
+FilterPosition=Upper
+
+[Attach.NT.Services]
+AddService=ULRMMCBT,0,Service
+
+[Service]
+DisplayName=%Filter%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\ulrmmcbt.sys
+
+[Attach.NT.Wdf]
+KmdfService=ULRMMCBT,Framework
+
+[Framework]
+KmdfLibraryVersion=1.29
+
+[Strings]
+Provider="ULRMM"
+Filter="ULRMM CBT test volume filter"
+Media="ULRMM driver package"
