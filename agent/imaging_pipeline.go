@@ -209,10 +209,6 @@ type imagingPiece struct {
 	slot    *imagingSlot
 	payload []byte
 	state   int8
-	// sent before a lookup named it missing
-	spec bool
-	// the last upload stored new data
-	created bool
 	resent  int
 }
 
@@ -228,11 +224,8 @@ type imagingPipe struct {
 	client  *http.Client
 	timeout time.Duration
 	// blocks in stream order that are not attached yet
-	pend []*imagingPiece
-	// blocks found new in a row; half of it is sent ahead of a lookup
-	streak int
-	// the server names every block of a lookup it lacks, so nothing is sent ahead
-	exact bool
+	pend    []*imagingPiece
+	packers chan *imagingPacker
 }
 
 // stage runs one stage of the pipeline. Its error or panic ends the others;
@@ -250,8 +243,8 @@ func (p *imagingPipe) stage(fail context.CancelCauseFunc, run func() error) (err
 	return run()
 }
 
-// pipeline uploads the stream with one reader, workers that hash and
-// compress, in-order lookups through parts/ and parallel streams to the
+// pipeline hashes before the in-order lookups through parts/. Only
+// missing blocks reach the compression workers and parallel streams to the
 // store service. A block is attached only after its upload was answered
 // with 2xx. It adds to sum and seal as the serial loop does and gives the
 // stream length.
@@ -268,16 +261,14 @@ func (t *imagingTransfer) pipeline(ctx context.Context, m imagingManifest, sourc
 	// stream; the limit of the client would cut it short
 	client := *t.client
 	client.Timeout, p.client, p.timeout = 0, &client, t.client.Timeout*time.Duration(p.streams)
-	packers := make([]*imagingPacker, p.workers)
-	for i := range packers {
+	p.packers = make(chan *imagingPacker, p.workers)
+	for range p.workers {
 		k, err := newImagingPacker(m)
 		if err != nil {
-			for _, k := range packers[:i] {
-				k.close()
-			}
 			return 0, err
 		}
-		packers[i] = k
+		defer k.close()
+		p.packers <- k
 	}
 	r.mu.Lock()
 	r.streams, r.workers = p.streams, p.workers
@@ -303,11 +294,10 @@ func (t *imagingTransfer) pipeline(ctx context.Context, m imagingManifest, sourc
 			return p.read(pctx, source, jobs, sum, &size)
 		})
 	})
-	for _, k := range packers {
+	for range p.workers {
 		packing.Add(1)
 		wg.Go(func() {
 			defer packing.Done()
-			defer k.close()
 			p.stage(fail, func() error {
 				for pc := range jobs {
 					// the reader closes jobs once it sees the cancel
@@ -316,13 +306,7 @@ func (t *imagingTransfer) pipeline(ctx context.Context, m imagingManifest, sourc
 					}
 					start := time.Now()
 					pc.sum = sha256.Sum256(pc.raw)
-					payload, err := k.pack(pc.slot, pc.raw)
-					r.nsPack.Add(int64(time.Since(start)))
-					if err != nil {
-						fail(err)
-						continue
-					}
-					pc.payload = payload
+					r.nsHash.Add(int64(time.Since(start)))
 					packed <- pc
 				}
 				return nil
@@ -391,13 +375,16 @@ func (p *imagingPipe) read(ctx context.Context, source io.Reader, jobs chan<- *i
 			*size += int64(n)
 			index++
 			r.read(n)
+			start = time.Now()
 			if sparse && bytes.Equal(raw, imagingZero[:n]) {
+				r.nsHash.Add(int64(time.Since(start)))
 				continue
 			}
 			if stream {
-				start = time.Now()
 				sum.Write(raw)
-				r.nsPack.Add(int64(time.Since(start)))
+			}
+			if stream || sparse {
+				r.nsHash.Add(int64(time.Since(start)))
 			}
 			// at most window pieces exist, so this never blocks
 			jobs <- &imagingPiece{imagingPart: imagingPart{i: index - 1, raw: raw, end: *size}, seq: seq, slot: s}
@@ -432,11 +419,6 @@ func (p *imagingPipe) attach(ctx context.Context, packed <-chan *imagingPiece, r
 	}
 	landed := func(pc *imagingPiece) {
 		pc.state = pieceStored
-		if pc.created {
-			p.streak++
-		} else {
-			p.streak = 0
-		}
 	}
 	for {
 		for drained := false; !drained; {
@@ -459,7 +441,6 @@ func (p *imagingPipe) attach(ctx context.Context, packed <-chan *imagingPiece, r
 			}
 			continue
 		}
-		p.speculate()
 		select {
 		case pc, ok := <-packed:
 			take(pc, ok)
@@ -467,30 +448,6 @@ func (p *imagingPipe) attach(ctx context.Context, packed <-chan *imagingPiece, r
 			landed(pc)
 		case <-ctx.Done():
 			return context.Cause(ctx)
-		}
-	}
-}
-
-// speculate sends blocks ahead of their lookup while the data is new: a
-// lookup of an older server names only the first missing block of a batch.
-func (p *imagingPipe) speculate() {
-	if p.exact {
-		return
-	}
-	ahead := 0
-	for _, pc := range p.pend {
-		if pc.spec && pc.state != pieceFresh {
-			ahead++
-		}
-	}
-	for _, pc := range p.pend {
-		if ahead >= p.streak/2 {
-			return
-		}
-		if pc.state == pieceFresh {
-			pc.state, pc.spec = pieceSent, true
-			p.upq <- pc
-			ahead++
 		}
 	}
 }
@@ -514,9 +471,7 @@ func (p *imagingPipe) lookupFront(ctx context.Context) error {
 	if err := r.charge(ctx, len(body)); err != nil {
 		return err
 	}
-	start := time.Now()
 	data, status, err := p.t.requestRetry(ctx, "POST", "parts/", body, "application/json")
-	r.nsLookup.Add(int64(time.Since(start)))
 	r.uploaded(0, len(body))
 	var answer struct {
 		Missing []int  `json:"missing"`
@@ -541,7 +496,7 @@ func (p *imagingPipe) lookupFront(ctx context.Context) error {
 	if err := json.Unmarshal(data, &answer); err != nil {
 		return err
 	}
-	p.exact = p.exact || answer.Unknown != nil
+
 	k := n
 	if len(answer.Missing) > 0 {
 		// a sparse batch has gaps between its indices
@@ -564,7 +519,7 @@ func (p *imagingPipe) lookupFront(ctx context.Context) error {
 				return fmt.Errorf("the server did not keep block %d after its upload", pc.i)
 			}
 		}
-		pc.state, pc.spec = pieceSent, false
+		pc.state = pieceSent
 		p.upq <- pc
 	}
 	return nil
@@ -573,10 +528,6 @@ func (p *imagingPipe) lookupFront(ctx context.Context) error {
 // attached drops the first k pending blocks and frees their slots.
 func (p *imagingPipe) attached(k int) {
 	for _, pc := range p.pend[:k] {
-		if pc.state == pieceFresh {
-			// known to the server already
-			p.streak = 0
-		}
 		p.free <- pc.slot
 	}
 	p.pend = p.pend[k:]
@@ -587,6 +538,18 @@ func (p *imagingPipe) attached(k int) {
 // cover the rest.
 func (p *imagingPipe) put(ctx context.Context, pc *imagingPiece) error {
 	r := p.t.run
+	if pc.payload == nil {
+		k := <-p.packers
+		start := time.Now()
+		payload, err := func() ([]byte, error) { defer func() { p.packers <- k }(); return k.pack(pc.slot, pc.raw) }()
+		if p.m.Codec != "none" {
+			r.nsCompress.Add(int64(time.Since(start)))
+		}
+		if err != nil {
+			return err
+		}
+		pc.payload = payload
+	}
 	target := fmt.Sprintf("%sblock/%x?size=%d&codec=%s", p.url, pc.sum, len(pc.raw), p.m.Codec)
 	stale, rejected := "", false
 	for {
@@ -616,9 +579,8 @@ func (p *imagingPipe) put(ctx context.Context, pc *imagingPiece) error {
 		r.nsUpload.Add(int64(time.Since(start)))
 		switch {
 		case err == nil:
-			pc.created = status == http.StatusCreated
 			raw := 0
-			if pc.created {
+			if status == http.StatusCreated {
 				raw = len(pc.raw)
 			}
 			r.uploaded(raw, len(pc.payload))
@@ -628,6 +590,9 @@ func (p *imagingPipe) put(ctx context.Context, pc *imagingPiece) error {
 		case status == http.StatusUnprocessableEntity && !rejected:
 			rejected = true
 		case status == http.StatusUnprocessableEntity:
+			if p.m.Codec == "v2" {
+				return &imagingFinal{"failed", fmt.Sprintf("The server rejected the encrypted header of block %d twice.", pc.i)}
+			}
 			return &imagingFinal{"failed", fmt.Sprintf("The server refused block %d twice: its data did not match its SHA-256.", pc.i)}
 		case status == http.StatusConflict:
 			return &imagingFinal{"interrupted", "The server closed the upload of this backup."}

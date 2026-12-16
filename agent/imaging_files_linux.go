@@ -669,7 +669,7 @@ func linuxFilesAttr() *syscall.SysProcAttr {
 }
 
 // linuxFilesNice lowers the CPU priority of the walking thread for a
-// background run; the I/O class is idle in every run.
+// background run. The same thread owns the walk and its I/O priority.
 func linuxFilesNice(priority string) {
 	if priority == "background" {
 		linuxSetpriority(unix.PRIO_PROCESS, 0, 10)
@@ -778,7 +778,11 @@ func ImagingStreamCommand(args []string) error {
 	unix.CloseOnExec(3)
 	// An I/O priority belongs to a thread, and the walk runs on this one.
 	runtime.LockOSThread()
-	unix.Syscall(unix.SYS_IOPRIO_SET, 1, 0, 3<<13)
+	if approved.Priority == "background" {
+		if _, _, e := unix.Syscall(unix.SYS_IOPRIO_SET, 1, 0, 3<<13); e != 0 {
+			return fmt.Errorf("set backup I/O priority: %w", e)
+		}
+	}
 	linuxFilesNice(approved.Priority)
 	ctx := context.Background()
 	plan := linuxFilesCurrent(ctx)
@@ -787,6 +791,12 @@ func ImagingStreamCommand(args []string) error {
 		return err
 	}
 	swapFiles, skip := linuxSwapFiles(ctx, volumes)
+	// The spool is filled while a live file system is walked. Never include
+	// this backup's own ciphertext or journals in the input.
+	var pending unix.Stat_t
+	if unix.Lstat((&Agent{}).backupSpool(), &pending) == nil {
+		skip[[2]uint64{pending.Dev, pending.Ino}] = true
+	}
 	layout, boot, err := linuxFilesLayout(ctx, plan, volumes, swapFiles, approved.Missing)
 	if err != nil {
 		return err
@@ -1374,6 +1384,9 @@ func (w *linuxFilesWriter) entry(dirfd int, parent, base string) error {
 		return w.missing(name, err, true)
 	}
 	if w.swap[[2]uint64{st.Dev, st.Ino}] {
+		if st.Mode&unix.S_IFMT == unix.S_IFDIR {
+			return nil
+		}
 		w.skip(name, "swap file")
 		return nil
 	}
@@ -1628,4 +1641,19 @@ func linuxXattrsOnce(list func([]byte) (int, error), get func(string, []byte) (i
 		records["SCHILY.xattr."+name] = string(value[:n])
 	}
 	return records, nil
+}
+
+func init() {
+	imagingBackgroundIO = func() (func(), error) {
+		runtime.LockOSThread()
+		old, _, e := unix.Syscall(unix.SYS_IOPRIO_GET, 1, 0, 0)
+		if e == 0 {
+			_, _, e = unix.Syscall(unix.SYS_IOPRIO_SET, 1, 0, 3<<13)
+		}
+		if e != 0 {
+			runtime.UnlockOSThread()
+			return nil, e
+		}
+		return func() { unix.Syscall(unix.SYS_IOPRIO_SET, 1, 0, old); runtime.UnlockOSThread() }, nil
+	}
 }

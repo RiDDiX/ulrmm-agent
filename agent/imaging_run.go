@@ -88,6 +88,8 @@ type imagingSample struct {
 // imagingRun is one protocol-2 run of a sealed claim. Its context ends with
 // the first cause that stops it.
 type imagingRun struct {
+	metrics captureMetrics
+	skipped atomic.Int64
 	a       *Agent
 	claim   imagingClaim
 	t       *imagingTransfer
@@ -122,12 +124,18 @@ type imagingRun struct {
 	expectedBytes int64
 	// set by a parallel upload; 0 is the serial path
 	streams, workers int
-	// stage times of the parallel upload in nanoseconds
-	nsRead, nsPack, nsLookup, nsUpload, nsWait, nsThrottle atomic.Int64
+	// Sum nanoseconds across streams before rounding to milliseconds.
+	manualPause                                   bool
+	limits                                        imagingLimits
+	cachePeak                                     atomic.Int64
+	nsEncrypt                                     atomic.Int64
+	nsSnapshot, nsRead, nsHash, nsCompress, nsNet atomic.Int64
+	nsLookup, nsUpload, nsWait, nsThrottle        atomic.Int64
 }
 
 func (a *Agent) imagingRunStart(ctx context.Context, claim imagingClaim, t *imagingTransfer) *imagingRun {
 	r := &imagingRun{a: a, claim: claim, t: t, done: make(chan struct{}), metered: make(chan struct{}), ended: make(chan struct{}), step: "snapshot"}
+	r.limits, r.manualPause = claim.Limits, claim.Paused
 	r.ctx, r.cancel = context.WithCancelCause(ctx)
 	r.meterCtx, r.meterCancel = context.WithCancel(context.Background())
 	t.run = r
@@ -141,7 +149,12 @@ func (a *Agent) imagingRunStart(ctx context.Context, claim imagingClaim, t *imag
 	s := &a.imaging
 	s.mu.Lock()
 	s.run = r
+	recovered := s.recovered
+	s.recovered = nil
 	s.mu.Unlock()
+	for _, line := range recovered {
+		r.logf("%s", line)
+	}
 	r.logf("Backup run started (%s).", claim.Trigger)
 	tick := time.NewTicker(imagingProgressEvery)
 	go func() {
@@ -263,6 +276,8 @@ func (r *imagingRun) body(final *imagingFinal, onlyLogHooks bool) (map[string]an
 	state, reason := "running", ""
 	if !r.netSince.IsZero() {
 		state, reason = "paused", "network"
+	} else if r.manualPause {
+		state, reason = "paused", "manual"
 	} else if !r.batterySince.IsZero() {
 		state, reason = "paused", "battery"
 	}
@@ -288,9 +303,19 @@ func (r *imagingRun) body(final *imagingFinal, onlyLogHooks bool) (map[string]an
 	if r.expectedBytes > 0 {
 		b["counters"].(map[string]any)["expected_bytes"] = r.expectedBytes
 	}
+	c := b["counters"].(map[string]any)
+	hash, pack, lookup := r.nsHash.Load(), r.nsCompress.Load(), r.nsLookup.Load()
+	r.captureCounters(c)
+	c["cache_peak_bytes"] = r.cachePeak.Load()
+	c["snapshot_ms"] = time.Duration(r.nsSnapshot.Load()).Milliseconds()
+	c["read_ms"] = time.Duration(r.nsRead.Load()).Milliseconds()
+	c["hash_dedup_ms"] = time.Duration(hash + lookup).Milliseconds()
+	c["compress_ms"] = time.Duration(pack).Milliseconds()
+	c["encrypt_ms"] = time.Duration(r.nsEncrypt.Load()).Milliseconds()
+	c["net_transfer_ms"] = time.Duration(r.nsNet.Load()).Milliseconds()
 	if r.workers > 0 {
-		c := b["counters"].(map[string]any)
-		for key, ns := range map[string]*atomic.Int64{"ms_read": &r.nsRead, "ms_pack": &r.nsPack, "ms_lookup": &r.nsLookup,
+		c["ms_pack"] = time.Duration(hash + pack).Milliseconds()
+		for key, ns := range map[string]*atomic.Int64{"ms_read": &r.nsRead, "ms_lookup": &r.nsLookup,
 			"ms_upload": &r.nsUpload, "ms_wait": &r.nsWait, "ms_throttle": &r.nsThrottle} {
 			c[key] = ns.Load() / int64(time.Millisecond)
 		}
@@ -315,10 +340,20 @@ func (r *imagingRun) answered(data []byte, status int, err error, n imagingTaken
 	case err == nil:
 		r.drop(n)
 		var answer struct {
+			Paused bool
+			Limits *imagingLimits
 			Cancel bool `json:"cancel"`
 		}
-		if json.Unmarshal(data, &answer) == nil && answer.Cancel {
-			r.cancel(imagingCancelled)
+		if json.Unmarshal(data, &answer) == nil {
+			r.mu.Lock()
+			r.manualPause = answer.Paused
+			if answer.Limits != nil {
+				r.limits = *answer.Limits
+			}
+			r.mu.Unlock()
+			if answer.Cancel {
+				r.cancel(imagingCancelled)
+			}
 		}
 	case status == http.StatusNotFound || status == http.StatusForbidden:
 		r.cancel(err)
@@ -653,7 +688,7 @@ func (r *imagingRun) gate(ctx context.Context) error {
 	}
 	for {
 		r.mu.Lock()
-		paused := !r.batterySince.IsZero()
+		paused := r.manualPause || !r.batterySince.IsZero()
 		r.mu.Unlock()
 		if !paused {
 			return context.Cause(r.ctx)
@@ -696,7 +731,16 @@ func (r *imagingRun) charge(ctx context.Context, n int) error {
 	}
 	now := time.Now()
 	r.mu.Lock()
-	wait := r.bucket.take(now, n, int64(imagingThrottleKbps(r.claim.RunConfig.Throttle, now))*125)
+	rate := int64(imagingThrottleKbps(r.claim.RunConfig.Throttle, now)) * 125
+	if r.limits.Throttle != nil {
+		if window := int64(imagingThrottleKbps(*r.limits.Throttle, now)) * 125; window > 0 && (rate <= 0 || rate > window) {
+			rate = window
+		}
+	}
+	if cap := int64(r.limits.UploadMiB) << 20; cap > 0 && (rate <= 0 || rate > cap) {
+		rate = cap
+	}
+	wait := r.bucket.take(now, n, rate)
 	r.mu.Unlock()
 	if wait <= 0 {
 		return nil

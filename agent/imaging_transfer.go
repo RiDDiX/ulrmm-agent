@@ -122,6 +122,17 @@ func (t *imagingTransfer) do(ctx context.Context, client *http.Client, method, t
 	if content != "" {
 		req.Header.Set("Content-Type", content)
 	}
+	// Per HTTP attempt, without throttle, token renewal or retry sleeps.
+	if t.run != nil && (method == http.MethodPut || path == "parts/" || path == "probe/") {
+		start := time.Now()
+		defer func() {
+			if path == "parts/" || path == "probe/" {
+				t.run.nsLookup.Add(int64(time.Since(start)))
+			} else {
+				t.run.nsNet.Add(int64(time.Since(start)))
+			}
+		}()
+	}
 	r, e := client.Do(req)
 	if e != nil {
 		return nil, 0, e
@@ -164,7 +175,7 @@ func (t *imagingTransfer) requestRetry(ctx context.Context, method, path string,
 func (t *imagingTransfer) retrying(ctx context.Context, back bool, send func() ([]byte, int, error)) ([]byte, int, error) {
 	for attempt := 0; ; attempt++ {
 		data, status, err := send()
-		if err == nil || !imagingTemporary(status) {
+		if err == nil || !imagingTemporary(status) && !(status == http.StatusLocked && t.run != nil && t.run.claim.Storage != nil) {
 			if back {
 				t.run.netBack()
 			}
@@ -217,6 +228,9 @@ func (p imagingPart) path() string {
 }
 
 func (t *imagingTransfer) upload(ctx context.Context, m imagingManifest, source io.Reader) error {
+	if t.run != nil && t.run.claim.Storage != nil {
+		return t.uploadV2(ctx, m, source)
+	}
 	sparse := imagingSparse(m.Native.Method)
 	// the single part/ request cannot leave a gap
 	if sparse && t.run == nil {
@@ -253,7 +267,11 @@ func (t *imagingTransfer) upload(ctx context.Context, m imagingManifest, source 
 				if bufs[len(parts)] == nil {
 					bufs[len(parts)] = make([]byte, imagingBlock)
 				}
+				start := time.Now()
 				n, e := io.ReadFull(source, bufs[len(parts)])
+				if t.run != nil {
+					t.run.nsRead.Add(int64(time.Since(start)))
+				}
 				if e == io.EOF {
 					eof = true
 					break
@@ -265,7 +283,9 @@ func (t *imagingTransfer) upload(ctx context.Context, m imagingManifest, source 
 				size += int64(n)
 				index++
 				t.run.read(n)
+				start = time.Now()
 				if sparse && bytes.Equal(raw, imagingZero[:n]) {
+					t.run.nsHash.Add(int64(time.Since(start)))
 					continue
 				}
 				h := sha256.Sum256(raw)
@@ -276,6 +296,9 @@ func (t *imagingTransfer) upload(ctx context.Context, m imagingManifest, source 
 					sum.Write(h[:])
 				default:
 					sum.Write(raw)
+				}
+				if t.run != nil {
+					t.run.nsHash.Add(int64(time.Since(start)))
 				}
 				parts = append(parts, imagingPart{index - 1, raw, h, size})
 			}
@@ -302,6 +325,15 @@ func (t *imagingTransfer) upload(ctx context.Context, m imagingManifest, source 
 		digest, fields["parts"] = seal.sum(size), seal.parts
 	}
 	fields["sha256"], fields["size"] = digest, size
+	return t.sealUpload(ctx, m, fields, sparse, size, digest)
+}
+func (t *imagingTransfer) sealUpload(ctx context.Context, m imagingManifest, fields map[string]any, sparse bool, size int64, digest string) error {
+	if t.run != nil {
+		// Commit the final sample with the map. Verification can finish
+		// before the cleanup PATCH arrives.
+		sample, _ := t.run.body(nil, false)
+		fields["counters"] = sample["counters"]
+	}
 	body, _ := json.Marshal(fields)
 	_, _, err := t.requestRetry(ctx, "POST", "seal/", body, "application/json")
 	if err != nil {
@@ -338,6 +370,7 @@ func (t *imagingTransfer) committed(ctx context.Context, m imagingManifest, p im
 }
 
 func (t *imagingTransfer) put(ctx context.Context, m imagingManifest, p imagingPart) (int, error) {
+	start := time.Now()
 	var b bytes.Buffer
 	payload := p.raw
 	if m.Codec == "gzip" {
@@ -364,6 +397,9 @@ func (t *imagingTransfer) put(ctx context.Context, m imagingManifest, p imagingP
 		payload = t.zstd.EncodeAll(p.raw, nil)
 	} else if m.Codec != "none" {
 		return 0, errors.New("unsupported imaging compression")
+	}
+	if t.run != nil && m.Codec != "none" {
+		t.run.nsCompress.Add(int64(time.Since(start)))
 	}
 	if err := t.run.charge(ctx, len(payload)); err != nil {
 		return 0, err

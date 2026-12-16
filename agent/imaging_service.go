@@ -22,6 +22,10 @@ import (
 // imagingClaim is a protocol-2 claim. Only an answer the transport opened
 // from a seal fills more than the grant.
 type imagingClaim struct {
+	Capture captureOptions  `json:"capture"`
+	Storage *imagingStorage `json:"storage_v2"`
+	Limits  imagingLimits
+	Paused  bool
 	imagingGrant
 	Run       string `json:"run"`
 	Trigger   string `json:"trigger"`
@@ -74,6 +78,7 @@ func (a *Agent) imagingPoll(ctx context.Context, capability ImagingCapability) e
 		return errors.New("native imaging requires an HTTPS agent control channel")
 	}
 	path := fmt.Sprintf("/api/v3/%s/imaging/", a.AgentID)
+	a.reapSnapshots(ctx)
 	a.imagingRevalidate()
 	report, sent := a.imagingReport(capability)
 	r, e := a.imagingSend(ctx, path, report, sent)
@@ -82,6 +87,9 @@ func (a *Agent) imagingPoll(ctx context.Context, capability ImagingCapability) e
 	}
 	// a refused seal fails a poll without a claim, so the loop backs off
 	refused := a.imagingSyncConfig(ctx, r.Header().Get(imagingConfigHeader))
+	if refused == nil && r.StatusCode() == 204 && r.Header().Get("X-ULRMM-Recovery") == "pending" {
+		return a.receiveRecovery(ctx, path+"recovery/")
+	}
 	if r.StatusCode() == 204 || r.StatusCode() == 404 {
 		return refused
 	}
@@ -92,6 +100,12 @@ func (a *Agent) imagingPoll(ctx context.Context, capability ImagingCapability) e
 	// its id; once a run starts, its failures go by PATCH
 	claim, e := decodeImagingClaim(r.Body(), r.Header().Get(imagingOpened) == "1")
 	grant := claim.imagingGrant
+	if claim.Run != "" && claim.Capture.extended() {
+		if claim.Storage == nil {
+			return errors.New("snapshot capture requires an encrypted grant")
+		}
+		capability = a.captureCapability(capability)
+	}
 	phase, early := "network", true
 	if e == nil {
 		e = func() error {
@@ -138,6 +152,15 @@ var imagingStartCapture = nativeImagingCapture
 // takes the VSS snapshot, stages wbadmin or runs Time Machine before it returns.
 func (a *Agent) imagingCapture(ctx context.Context, t *imagingTransfer, run *imagingRun, capability *ImagingCapability, phase *string) error {
 	path := fmt.Sprintf("/api/v3/%s/imaging/", a.AgentID)
+	if run != nil && run.claim.Storage != nil && a.pendingBackup() == t.grant.Image {
+		m, err := t.manifest(ctx, a.AgentID, capability.SourceID, "capture")
+		if err != nil {
+			return err
+		}
+		*phase = "upload"
+		run.setStep("transfer")
+		return t.uploadV2(ctx, m, nil)
+	}
 	if err := run.runHooks("pre-backup"); err != nil {
 		return err
 	}
@@ -153,7 +176,10 @@ func (a *Agent) imagingCapture(ctx context.Context, t *imagingTransfer, run *ima
 	primary, all := a.imagingProbe(ctx)
 	*capability = primary
 	var c ImagingCapability
-	if i := slices.IndexFunc(all, func(x ImagingCapability) bool { return x.Method == m.Native.Method }); i >= 0 {
+	if run != nil && run.claim.Capture.extended() {
+		c = a.captureCapability(primary)
+		*capability = c
+	} else if i := slices.IndexFunc(all, func(x ImagingCapability) bool { return x.Method == m.Native.Method }); i >= 0 {
 		c = all[i]
 	}
 	if !c.Ready || m.Native.Method != c.Method || m.Native.DeviceUUID != c.DeviceUUID || m.Native.SourceID != c.SourceID {
@@ -191,23 +217,44 @@ func (a *Agent) imagingCapture(ctx context.Context, t *imagingTransfer, run *ima
 	defer post()
 	err = run.runHooks("pre-snapshot")
 	if err == nil {
+		if run != nil && run.claim.Storage != nil {
+			if err := os.MkdirAll(a.backupSpool(), 0700); err != nil {
+				return err
+			}
+			if err := run.gate(ctx); err != nil {
+				return err
+			}
+		}
 		if run != nil {
 			m.Native.Priority, m.Native.run = run.claim.RunConfig.Priority, run
 		}
 		run.logf("Snapshot started.")
+		start := time.Now()
 		// the Linux start gives a typed nil with its error
-		if stream, err = imagingStartCapture(ctx, m.Native); err != nil {
+		if run != nil && run.claim.Capture.extended() {
+			stream, err = run.startSnapshot(ctx)
+		} else {
+			stream, err = imagingStartCapture(ctx, m.Native)
+		}
+		if err != nil {
 			stream = nil
+		}
+		if run != nil {
+			run.nsSnapshot.Store(int64(time.Since(start)))
 		}
 	}
 	if stream != nil {
 		defer func() {
 			if err := stream.Close(); err != nil {
+				run.logf("Imaging source close: %v", err)
 				a.Logger.Warnln("Imaging source close:", err)
 			}
 		}()
 	}
-	if perr := post(); err == nil {
+	if view, ok := stream.(*captureView); ok && view.metrics.Engine == "fsfreeze" {
+		thaw := view.validate
+		view.validate = func() error { return errors.Join(thaw(), post()) }
+	} else if perr := post(); err == nil {
 		err = perr
 	}
 	if err != nil {
@@ -228,6 +275,9 @@ func (a *Agent) imagingCapture(ctx context.Context, t *imagingTransfer, run *ima
 	}
 	if staged, ok := stream.(interface{ Finish() error }); ok {
 		if cleanup := staged.Finish(); cleanup != nil {
+			if run != nil {
+				run.warn("other", "Post-seal snapshot completion failed: "+cleanup.Error())
+			}
 			a.Logger.Warnln("Imaging staging cleanup:", cleanup)
 		}
 	}

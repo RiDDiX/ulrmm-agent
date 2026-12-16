@@ -164,6 +164,9 @@ func vssCOMInit() (func(), error) {
 // newVSSRequester creates the object in the backup context for a copy
 // backup, on the thread vssCOMInit ran on.
 func newVSSRequester(stop <-chan struct{}, logf func(string, ...any)) (*vssRequester, error) {
+	return requestVSS(stop, logf, false)
+}
+func requestVSS(stop <-chan struct{}, logf func(string, ...any), components bool) (*vssRequester, error) {
 	ctor := vssConstructor()
 	if ctor == nil {
 		return nil, errors.New("The VSS requester interface is unavailable.")
@@ -187,7 +190,11 @@ func newVSSRequester(stop <-chan struct{}, logf func(string, ...any)) (*vssReque
 		r.release()
 		return nil, err
 	}
-	if err := vssFailed("SetBackupState", r.bc.call(vSetBackupState, 0, 0, vssBtCopy, 0)); err != nil {
+	selectComponents, backupType := uintptr(0), uintptr(vssBtCopy)
+	if components {
+		selectComponents, backupType = 1, 1
+	} // VSS_BT_FULL
+	if err := vssFailed("SetBackupState", r.bc.call(vSetBackupState, selectComponents, 0, backupType, 0)); err != nil {
 		r.release()
 		return nil, err
 	}

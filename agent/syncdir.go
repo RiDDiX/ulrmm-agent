@@ -38,13 +38,15 @@ func writeFileSynced(path string, b []byte, mode os.FileMode) error {
 }
 
 // syncDir makes a rename in dir survive a power cut. Windows cannot sync a
-// directory; errors change nothing for the caller, the file itself is synced.
-func syncDir(dir string) {
+// directory. Callers requiring a durable boundary must check the error.
+func syncDir(dir string) error {
 	if runtime.GOOS == "windows" {
-		return
+		return nil
 	}
-	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
-		d.Close()
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
 	}
+	defer d.Close()
+	return d.Sync()
 }

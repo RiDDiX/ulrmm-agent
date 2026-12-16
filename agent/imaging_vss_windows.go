@@ -375,6 +375,17 @@ func (s *vssStream) readEvents() {
 				s.run.expect(*e.ExpectedBytes)
 			}
 		case "snapshot":
+			if s.run != nil {
+				s.run.mu.Lock()
+				s.run.metrics = captureMetrics{Engine: "vss", Mode: "bitmap_hash", Consistency: "vss"}
+				for _, w := range e.Writers {
+					s.run.metrics.Writers = append(s.run.metrics.Writers, writerResult{w.Name, w.State, w.Failure, true})
+					if w.Failure != "" || strings.HasPrefix(w.State, "FAILED_") {
+						s.run.metrics.Consistency = "degraded"
+					}
+				}
+				s.run.mu.Unlock()
+			}
 			s.run.logf("Snapshot set %s holds the volumes; %d VSS writers reported.", e.Set, len(e.Writers))
 			if !snapshot {
 				snapshot = true
@@ -831,4 +842,18 @@ func (c *vssChild) members(disks []vssPlanDisk, devices map[string]string, buf [
 		out = append(out, sd)
 	}
 	return out, volumes, expected, nil
+}
+
+func init() {
+	setPriority := modkernel32.NewProc("SetThreadPriority")
+	imagingBackgroundIO = func() (func(), error) {
+		runtime.LockOSThread()
+		thread := uintptr(windows.CurrentThread())
+		const begin, end = 0x10000, 0x20000 // THREAD_MODE_BACKGROUND_BEGIN and END
+		if ok, _, err := setPriority.Call(thread, begin); ok == 0 {
+			runtime.UnlockOSThread()
+			return nil, err
+		}
+		return func() { setPriority.Call(thread, end); runtime.UnlockOSThread() }, nil
+	}
 }

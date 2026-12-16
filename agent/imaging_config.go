@@ -125,6 +125,7 @@ type imagingState struct {
 	wakeProbe bool
 	upSince   time.Time
 	events    []string
+	recovered []string
 	refetch   bool
 	// one probe at a time; mu stays free meanwhile
 	probe sync.Mutex
@@ -493,7 +494,10 @@ func (a *Agent) imagingReport(capability ImagingCapability) (map[string]any, ima
 	} else {
 		all = []ImagingCapability{capability}
 	}
-	return map[string]any{
+	report := map[string]any{
+		"storage_v2":   true,
+		"engine":       a.captureCapability(capability),
+		"capture_v3":   true,
 		"protocol":     imagingProtocol,
 		"capability":   capability,
 		"capabilities": all,
@@ -503,7 +507,11 @@ func (a *Agent) imagingReport(capability ImagingCapability) (map[string]any, ima
 		"checks_at":  s.checksAtMs,
 		"conditions": map[string]any{"on_ac": ac, "up_since": upSince, "events": append([]string{}, s.events...)},
 		"deferred":   deferred,
-	}, imagingSent{len(s.events), s.gen, s.probeSeq}
+	}
+	if image := a.pendingBackup(); image != "" {
+		report["resume_image"] = image
+	}
+	return report, imagingSent{len(s.events), s.gen, s.probeSeq}
 }
 
 // imagingAnswered drops the events an answered poll carried.

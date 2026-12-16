@@ -7,6 +7,8 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"strconv"
@@ -141,6 +143,16 @@ func sleepSeconds(n int) { time.Sleep(time.Duration(n) * time.Second) }
 
 func (a *Agent) AgentSvc(nc *nats.Conn) {
 	win := runtime.GOOS == "windows"
+	if nativeDriver.disable != nil {
+		if _, err := os.Lstat(filepath.Join(a.driverDir(), pendingDriver)); err == nil {
+			if err = privateDriverDir(a.driverDir()); err == nil {
+				err = nativeDriver.rollback(a.driverDir(), "unconfirmed activation after restart")
+			}
+			if err != nil {
+				a.Logger.Errorln("Driver startup rollback:", err)
+			}
+		}
+	}
 	a.RunMigrations()
 	a.dropInsecure()
 	if win {
@@ -234,6 +246,7 @@ func (a *Agent) AgentSvc(nc *nats.Conn) {
 
 	go a.guard("SelfHealSetup", a.SelfHealSetup)
 	if runtime.GOOS == "windows" || runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
+		go a.driverLoop()
 		go a.imagingLoop()
 	}
 	if win {

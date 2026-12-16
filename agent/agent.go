@@ -382,6 +382,57 @@ func (a *Agent) newAPIClient(baseURL string, headers map[string]string) *resty.C
 	return c
 }
 
+// streamStall ends a download that brought no byte for this long, the wait
+// for the answer included.
+var streamStall = 2 * time.Minute
+
+var errStreamStalled = errors.New("download stalled")
+
+// streamGet is a GET through a client set up like rClient, without its
+// total timeout that would cut a long body. ctx and a stall end it; the
+// caller closes the body.
+func (a *Agent) streamGet(ctx context.Context, path, key, value string) (*resty.Response, error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	guard := time.AfterFunc(streamStall, func() { cancel(errStreamStalled) })
+	r, err := a.newAPIClient(a.BaseURL, a.Headers).SetTimeout(0).R().SetContext(ctx).
+		SetDoNotParseResponse(true).SetQueryParam(key, value).Get(path)
+	if err != nil {
+		guard.Stop()
+		if context.Cause(ctx) == errStreamStalled {
+			err = errStreamStalled
+		}
+		cancel(nil)
+		return nil, err
+	}
+	guard.Reset(streamStall)
+	r.RawResponse.Body = &stallBody{r.RawResponse.Body, ctx, guard, cancel}
+	return r, nil
+}
+
+type stallBody struct {
+	io.ReadCloser
+	ctx    context.Context
+	guard  *time.Timer
+	cancel context.CancelCauseFunc
+}
+
+func (b *stallBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if n > 0 {
+		b.guard.Reset(streamStall)
+	}
+	if err != nil && err != io.EOF && context.Cause(b.ctx) == errStreamStalled {
+		err = errStreamStalled
+	}
+	return n, err
+}
+
+func (b *stallBody) Close() error {
+	b.guard.Stop()
+	b.cancel(nil)
+	return b.ReadCloser.Close()
+}
+
 // restyFor is a REST client for the RMM at host: its TLS setup, https
 // only. Redirects follow checkRedirect; without it the client would carry
 // Authorization on to plain http on the same host.

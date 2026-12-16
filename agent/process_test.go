@@ -4,14 +4,28 @@
 package agent
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"reflect"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/sirupsen/logrus"
 )
+
+func TestKillResult(t *testing.T) {
+	pid := int32(os.Getpid())
+	for _, err := range []error{os.ErrProcessDone, syscall.ESRCH} {
+		if got := killResult(pid, fmt.Errorf("kill: %w", err)); got != nil {
+			t.Fatal(got)
+		}
+	}
+	if got := killResult(pid, os.ErrPermission); got != os.ErrPermission {
+		t.Fatalf("lost permission error: %v", got)
+	}
+}
 
 func TestDescendantsSkipsReusedParentPID(t *testing.T) {
 	procs := []procEntry{

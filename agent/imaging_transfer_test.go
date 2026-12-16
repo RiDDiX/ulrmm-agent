@@ -668,7 +668,7 @@ func TestSealBodySparse(t *testing.T) {
 	slices.Sort(keys)
 	var want imagingSealV2
 	want.add(0, sha256.Sum256([]byte("tail")))
-	if fmt.Sprint(keys) != "[filecheck layout parts report sha256 size]" || f.seal["sha256"] != want.sum(4) ||
+	if fmt.Sprint(keys) != "[counters filecheck layout parts report sha256 size]" || f.seal["sha256"] != want.sum(4) ||
 		fmt.Sprint(f.seal["report"]) != "map[offset:50 size:60]" {
 		t.Fatalf("seal %v", f.seal)
 	}

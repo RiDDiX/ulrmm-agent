@@ -5,6 +5,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	rmm "git.riddix.de/RiDDiX/ulrmm-agent/shared"
@@ -323,12 +325,29 @@ func KillProc(pid int32) error {
 	if protectedPID(pid) {
 		return fmt.Errorf("process %d cannot be killed from the dashboard", pid)
 	}
-	p, err := process.NewProcess(pid)
+	// Keep the handle across the tree walk. A parent waiting for its last
+	// child can exit as soon as killTree terminates that child.
+	p, err := os.FindProcess(int(pid))
 	if err != nil {
-		return err
+		return killResult(pid, err)
 	}
+	defer p.Release()
 	killTree(pid)
-	return p.Kill()
+	return killResult(pid, p.Kill())
+}
+
+func killResult(pid int32, err error) error {
+	if err == nil || errors.Is(err, os.ErrProcessDone) || errors.Is(err, syscall.ESRCH) {
+		return nil
+	}
+	// Windows can report access denied for an exited process. Confirm it
+	// has exited and preserve the original error on an inconclusive check.
+	if runtime.GOOS == "windows" {
+		if exists, check := process.PidExists(pid); check == nil && !exists {
+			return nil
+		}
+	}
+	return err
 }
 
 func (a *Agent) KillHungUpdates() {

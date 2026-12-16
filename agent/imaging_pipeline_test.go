@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/rand/v2"
 	"net/http"
 	"os"
@@ -174,7 +175,7 @@ func TestPipelineMatchesSerial(t *testing.T) {
 			priority := map[string]string{"gzip": "background"}[codec]
 			f, tr := run(codec, priority, true)
 			_, requests, _ := f.snapshot()
-			if !reflect.DeepEqual(f.parts, serial.parts) || !reflect.DeepEqual(f.seal, serial.seal) {
+			if !reflect.DeepEqual(f.parts, serial.parts) || !reflect.DeepEqual(sealedMap(t, f.seal), sealedMap(t, serial.seal)) {
 				t.Fatalf("%s %s: parts %v seal %v, serial parts %v seal %v", method, codec, f.parts, f.seal, serial.parts, serial.seal)
 			}
 			probes := len(slices.DeleteFunc(slices.Clone(requests), func(s string) bool { return s != "GET /imaging/ingest/x/stats" }))
@@ -209,7 +210,7 @@ func TestPipelineAttachesInOrderAfterUpload(t *testing.T) {
 	}
 	f := newRunFake(t)
 	withIngest(f, 4, 16)
-	f.strict = true
+	f.exact, f.strict = true, true
 	var mu sync.Mutex
 	var done []int
 	f.onStore = func(id, _ string) (int, string) {
@@ -520,6 +521,7 @@ func TestPipelineThrottleSharedAcrossStreams(t *testing.T) {
 	blocks := randomBlocks(8, 8)
 	f := newRunFake(t)
 	withIngest(f, 4, 16)
+	f.exact = true
 	// a slow store keeps the requests of the streams open together
 	f.onStore = func(string, string) (int, string) {
 		time.Sleep(100 * time.Millisecond)
@@ -779,7 +781,7 @@ func TestPipelineUploadsUnknownBlocks(t *testing.T) {
 	for _, exact := range []bool{true, false} {
 		f := run(true, exact)
 		f.mu.Lock()
-		if !reflect.DeepEqual(f.parts, serial.parts) || !reflect.DeepEqual(f.seal, serial.seal) {
+		if !reflect.DeepEqual(f.parts, serial.parts) || !reflect.DeepEqual(sealedMap(t, f.seal), sealedMap(t, serial.seal)) {
 			t.Fatalf("exact %v: parts %v seal %v, serial parts %v seal %v", exact, f.parts, f.seal, serial.parts, serial.seal)
 		}
 		sent := map[string]int{}
@@ -788,10 +790,7 @@ func TestPipelineUploadsUnknownBlocks(t *testing.T) {
 		}
 		peak := f.peak
 		f.mu.Unlock()
-		if !exact {
-			continue
-		}
-		if peak < 2 {
+		if exact && peak < 2 {
 			t.Fatalf("the unknown blocks went one by one")
 		}
 		// exactly the unknown blocks, each once: nothing is sent ahead
@@ -852,4 +851,21 @@ func TestImagingIngestURL(t *testing.T) {
 	if imagingIngestURL("https://rmm.example/imaging/ingest//", "https://rmm.example/") {
 		t.Error("accepted a store URL for a transfer URL without an id")
 	}
+}
+
+// Compare the committed map independently of the measured worker timings.
+func sealedMap(t *testing.T, seal map[string]any) map[string]any {
+	t.Helper()
+	c, ok := seal["counters"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing seal counters: %v", seal)
+	}
+	for _, key := range []string{"snapshot_ms", "read_ms", "hash_dedup_ms", "compress_ms", "encrypt_ms", "net_transfer_ms"} {
+		if v, ok := c[key].(float64); !ok || v < 0 || (key == "encrypt_ms" && v != 0) {
+			t.Fatalf("invalid %s in %v", key, c)
+		}
+	}
+	out := maps.Clone(seal)
+	delete(out, "counters")
+	return out
 }
