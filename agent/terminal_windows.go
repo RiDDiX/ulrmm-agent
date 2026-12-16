@@ -15,7 +15,6 @@ import (
 	"unsafe"
 
 	"github.com/fourcorelabs/wintoken"
-	winpty "github.com/iamacarpet/go-winpty"
 	nats "github.com/nats-io/nats.go"
 	"github.com/sirupsen/logrus"
 	"golang.org/x/sys/windows"
@@ -39,7 +38,10 @@ type winTerm struct {
 
 	mu  sync.Mutex // hpc and pty, so a resize never meets a closed console
 	hpc windows.Handle
-	pty *winpty.WinPTY
+	pty interface {
+		Close()
+		SetSize(cols, rows uint32)
+	}
 
 	lastUse atomic.Int64
 	pumped  chan struct{}
@@ -347,52 +349,6 @@ func userSession(log *logrus.Logger, dir string) (*wintoken.Token, *uint16, stri
 		dir = home
 	}
 	return tok, env, dir
-}
-
-func (t *winTerm) startWinPTY(programDir, shell string, runAsUser bool) error {
-	if runAsUser {
-		sendWinTermInfo(t.nc, t.agentID, t.id, "This EOL Windows version does not support remote terminal 'Run as user'. Continuing as SYSTEM.")
-	}
-	if _, err := EnsureWinPTY(programDir, false); err != nil {
-		return err
-	}
-	exe := winptyShellPath(shell, getCMDExe(), getPowershellExe())
-	pty, err := winpty.OpenWithOptions(winpty.Options{
-		DLLPrefix:   programDir,
-		Command:     quoteCmdArg(exe),
-		Dir:         termWorkDir(),
-		Env:         os.Environ(),
-		InitialCols: termCols,
-		InitialRows: termRows,
-	})
-	if err != nil {
-		return fmt.Errorf("winpty open failed (%v)", err)
-	}
-	t.pty, t.in, t.out = pty, pty.StdIn, pty.StdOut
-	// winpty closes its handle on Close, the session keeps its own; without
-	// one nothing would see the shell exit
-	d, err := dupHandle(windows.Handle(pty.GetProcHandle()))
-	if err != nil {
-		close(t.pumped)
-		t.cleanup()
-		return fmt.Errorf("winpty process handle: %w", err)
-	}
-	t.proc = d
-	if canNestJobs() {
-		if job, err := newTermJob(); err == nil {
-			if windows.AssignProcessToJobObject(job, t.proc) == nil {
-				t.job = job
-			} else {
-				windows.CloseHandle(job)
-			}
-		}
-	}
-	if err := t.run(); err != nil {
-		close(t.pumped)
-		t.cleanup()
-		return err
-	}
-	return nil
 }
 
 // run registers the started session and starts its output pump and exit
