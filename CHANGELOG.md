@@ -1,5 +1,14 @@
 # Agent changelog
 
+## 2.16.12.2026 (2026-12-16)
+
+- software, Windows: fixed uninstall commands with spaces in the path and no quotes. The agent finds the program in the command and starts it without `cmd.exe`; the output and the exit code are in the history of the device (server 3.16.12.2026 or later)
+- software, Windows: only `.bat` and `.cmd` uninstallers still run through `cmd.exe`; those with shell characters such as `&`, `|` or `%` in the path or the arguments are refused. Network paths, `cmd.exe` and PowerShell are not accepted as uninstallers
+- software, Windows: MSI packages are always removed with `/X`, also when the registry has `/I`. `/qn` and `/norestart` are added unless the command has its own switches for them
+- software, Windows: variables such as `%ProgramFiles%` are replaced with the values of the account that runs the uninstaller
+- software, Windows: the software list also reports the quiet uninstall command
+- the agent compiles for Windows on ARM64; there is no release build for it yet
+
 ## 1.16.12.2026 (2026-12-16)
 
 - backup: encrypted upload (AES-256-GCM per block) when the policy asks for it (server 1.16.12.2026 or later). Missing blocks go through a limited local buffer, 512 MiB by default, and an interrupted upload continues from its last checkpoint once the whole source was read
